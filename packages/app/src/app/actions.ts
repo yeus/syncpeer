@@ -9,6 +9,7 @@ import {
   formatBytes,
   formatModified,
   isSavedDeviceConnected,
+  withdrawnLocalFolderEntries,
   rootFolderEntries,
   persistState,
   type AppState,
@@ -105,5 +106,6 @@ export {
   formatBytes,
   formatModified,
   isSavedDeviceConnected,
+  withdrawnLocalFolderEntries,
   rootFolderEntries,
 };

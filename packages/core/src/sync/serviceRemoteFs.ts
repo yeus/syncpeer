@@ -24,6 +24,7 @@ type Overview = {
   folderSyncStates: Awaited<ReturnType<SyncpeerSessionHandle["remoteFs"]["listFolderSyncStates"]>>;
   connectedVia: string;
   transportKind: SyncpeerSessionHandle["transportKind"];
+  authoritativeFolderList?: boolean;
   connectionScope?: SyncpeerSessionHandle["connectionScope"];
 };
 
@@ -183,8 +184,32 @@ const awaitServiceConnection = (
   const armWatchdog = () => {
     if (settled) return;
     if (timeout !== null) clearTimeout(timeout);
-    timeout = setTimeout(() =>
-      finish(new Error("Android service stopped reporting connection progress.")), idleTimeoutMs);
+    timeout = setTimeout(() => {
+      // A dropped WebView status event must not force another peer dial if the
+      // native service is still advancing. Probe its authoritative status once.
+      const beforeProbe = lastRevision;
+      const probe = new AbortController();
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => {
+          probe.abort();
+          reject(new Error("Android service stopped reporting connection progress."));
+        }, 8000);
+      });
+      void Promise.race([
+        rpc(withServiceProtocol({ operation: "status" }), probe.signal),
+        expired,
+      ]).then(raw => {
+        if (settled) return;
+        const status = requireResult(parseServiceResponse("status", raw));
+        accept(status.phase, status.active, status.peerPhase,
+          typeof status.error === "string" ? status.error : undefined, status.revision);
+        if (!settled && (typeof status.revision !== "number" || status.revision <= beforeProbe)) {
+          finish(new Error("Android service stopped reporting connection progress."));
+        }
+      }, error => finish(error instanceof Error ? error : new Error(String(error))))
+        .finally(() => { if (deadline) clearTimeout(deadline); });
+    }, idleTimeoutMs);
   };
   armWatchdog();
   if (signal?.aborted) { onAbort(); return; }
@@ -503,8 +528,13 @@ export async function createServiceOwnedSession(
   return {
     remoteDeviceId: String(options.remoteId || overview.device?.id || ""),
     remoteFs: remoteFs as unknown as SyncpeerSessionHandle["remoteFs"],
+    authoritativeFolderList: overview.authoritativeFolderList === true,
     connectedVia: overview.connectedVia,
     transportKind: overview.transportKind,
+    verifyFolderPassword: async (folderId: string, password: string) => {
+      const result = requireResult(await call({ operation: "verifyFolderPassword", folderId, password }));
+      if (result.verified !== true) throw new Error("Android service did not verify folder credentials.");
+    },
     updateFolderPasswords: async (folderPasswords: Record<string, string>) => {
       const result = requireResult(await call({ operation: "updateFolderPasswords", folderPasswords }));
       if (result.updated !== true) throw new Error("Android service did not apply folder credentials.");

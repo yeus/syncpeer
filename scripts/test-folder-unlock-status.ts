@@ -48,14 +48,17 @@ test("unlocking, failure, and later successful verification have distinct persis
 test("Save and unlock exposes progress synchronously, and storage errors remain folder-specific", async () => {
   const state = createInitialState(null);
   state.connection.remoteId = PEER;
+  state.session.isConnected = true;
   state.session.folders = [encryptedFolder(true) as never];
   let rejectSave!: (error: Error) => void;
   const pendingSave = new Promise<void>((_resolve, reject) => { rejectSave = reject; });
   const actions = createDeviceActions({
-    state, client: {} as never,
+    state, client: { verifyFolderPassword: async () => encryptedFolder(false) } as never,
     sessionStore: { actions: {
       setFolderPasswords: async () => undefined,
-    } } as never,
+      refreshOverview: async () => undefined,
+    }, getState: () => ({ ...createInitialSessionState(), phase: "connected",
+      remoteFs: {} as never, folders: [encryptedFolder(false) as never] }) } as never,
     refreshOverview: async () => undefined,
     refreshActiveView: async () => undefined,
     refreshCurrentDeviceId: async () => undefined,
@@ -72,7 +75,7 @@ test("Save and unlock exposes progress synchronously, and storage errors remain 
   assert.equal(folderIsLocked(state, "photos"), true);
 });
 
-test("password saved while peer offline remains unverified, not falsely unlocked", async () => {
+test("new password while offline remains a draft and cannot replace verified credentials", async () => {
   const state = createInitialState(null);
   state.connection.remoteId = PEER;
   state.session.folders = [encryptedFolder(true) as never];
@@ -83,10 +86,12 @@ test("password saved while peer offline remains unverified, not falsely unlocked
     refreshActiveView: async () => undefined,
     refreshCurrentDeviceId: async () => undefined,
     connectToDevice: async () => undefined,
-    savePasswords: async () => undefined,
+    savePasswords: async () => { throw new Error("Unverified password was persisted"); },
   });
   actions.updateFolderPasswordDraft("photos", "synthetic");
   await actions.saveFolderPassword("photos");
+  assert.deepEqual(state.passwords.saved, {});
+  assert.equal(state.passwords.drafts.photos, "synthetic");
   assert.equal(folderLockLabel(state, "photos"), "awaiting verification");
   assert.equal(folderIsLocked(state, "photos"), true);
 });
@@ -100,7 +105,10 @@ test("unverified live unlock does not falsely accuse an otherwise correct passwo
   const live = { ...createInitialSessionState(), phase: "connected" as const,
     remoteFs: {} as never, folders: [encryptedFolder(true) as never] };
   const actions = createDeviceActions({
-    state, client: {} as never,
+    state, client: { verifyFolderPassword: async (_id: string, passwords: Record<string, string>) => {
+      passwordSent = passwords.photos;
+      throw new Error("Folder unlock could not be verified. The previous password was preserved.");
+    } } as never,
     sessionStore: { actions: {
       setFolderPasswords: async (passwords: Record<string, string>) => {
         passwordSent = passwords.photos;
@@ -125,7 +133,9 @@ test("an explicit BEP password-token mismatch is reported distinctly", async () 
     remoteFs: {} as never,
     folders: [encryptedFolder(true, "Encryption password does not match this folder.") as never] };
   const actions = createDeviceActions({
-    state, client: {} as never,
+    state, client: { verifyFolderPassword: async () => {
+      throw new Error("Encryption password does not match this folder.");
+    } } as never,
     sessionStore: { actions: {
       setFolderPasswords: async () => undefined,
       refreshOverview: async () => undefined,
@@ -137,4 +147,49 @@ test("an explicit BEP password-token mismatch is reported distinctly", async () 
   actions.updateFolderPasswordDraft("photos", "synthetic-wrong-password");
   await assert.rejects(actions.saveFolderPassword("photos"), /does not match this folder/i);
   assert.match(folderUnlockError(state, "photos"), /does not match this folder/i);
+});
+test("rapid incorrect folder passwords never replace saved credentials or disconnect the peer", async () => {
+  const state = createInitialState(null);
+  state.connection.remoteId = PEER;
+  state.session.isConnected = true;
+  state.session.remoteFs = {} as never;
+  state.session.folders = [encryptedFolder(true) as never];
+  state.passwords.saved = { photos: "verified-old" };
+  const observed: string[] = [];
+  const saved: Record<string, string>[] = [];
+  let activeTrials = 0, maxConcurrent = 0, disconnected = 0;
+  const live = { ...createInitialSessionState(), phase: "connected" as const,
+    remoteFs: {} as never, folders: [encryptedFolder(false) as never] };
+  const actions = createDeviceActions({
+    state,
+    client: { verifyFolderPassword: async (_id: string, passwords: Record<string, string>) => {
+      activeTrials++;
+      maxConcurrent = Math.max(maxConcurrent, activeTrials);
+      observed.push(passwords.photos);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      activeTrials--;
+      if (passwords.photos !== "correct-new") throw new Error("Encryption password does not match this folder.");
+      return encryptedFolder(false);
+    }, disconnect: async () => { disconnected++; } } as never,
+    sessionStore: { actions: { setFolderPasswords: async () => undefined,
+      refreshOverview: async () => undefined }, getState: () => live } as never,
+    refreshOverview: async () => undefined,
+    refreshActiveView: async () => undefined, refreshCurrentDeviceId: async () => undefined,
+    connectToDevice: async () => undefined,
+    savePasswords: async values => { saved.push({ ...values }); },
+  });
+  actions.updateFolderPasswordDraft("photos", "incorrect-1");
+  const first = actions.saveFolderPassword("photos");
+  actions.updateFolderPasswordDraft("photos", "incorrect-2");
+  const second = actions.saveFolderPassword("photos");
+  actions.updateFolderPasswordDraft("photos", "correct-new");
+  const third = actions.saveFolderPassword("photos");
+  const outcomes = await Promise.allSettled([first, second, third]);
+  assert.deepEqual(outcomes.map(value => value.status), ["rejected", "rejected", "fulfilled"]);
+  assert.deepEqual(observed, ["incorrect-1", "incorrect-2", "correct-new"]);
+  assert.equal(maxConcurrent, 1);
+  assert.equal(saved.length, 1, "Only a verified credential may reach protected persistence.");
+  assert.equal(Object.values(state.passwords.saved)[0], "correct-new");
+  assert.equal(disconnected, 0);
+  assert.equal(state.session.isConnected, true);
 });

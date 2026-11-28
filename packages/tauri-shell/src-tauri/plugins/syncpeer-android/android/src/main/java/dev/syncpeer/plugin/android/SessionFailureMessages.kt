@@ -17,6 +17,14 @@ internal fun safeSessionError(error: Throwable): String {
     .mapNotNull { it.message }
     .joinToString(" ")
   return when {
+    text.contains("Encryption password does not match this folder.", ignoreCase = true) ->
+      "Encryption password does not match this folder."
+    text.contains("Peer has not supplied an encryption verification token", ignoreCase = true) ->
+      "The peer has not supplied a verification token for this encrypted folder."
+    text.contains("Connected peer does not offer this encrypted folder", ignoreCase = true) ->
+      "The connected peer no longer shares this encrypted folder."
+    text.contains("No authenticated peer is available to verify", ignoreCase = true) ->
+      "The authenticated peer is unavailable for folder-password verification."
     Regex("connection attempt was cancelled|signal is aborted", RegexOption.IGNORE_CASE)
       .containsMatchIn(text) -> "The previous connection attempt was cancelled. Try again."
     Regex("restarting its local storage service|document runtime", RegexOption.IGNORE_CASE)

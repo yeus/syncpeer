@@ -52,6 +52,34 @@ test("service-owned session browses, downloads and uploads without a second peer
   assert.deepEqual(supplied, [4, 5, 6]);
   await session.close();
 });
+test("native password-token verification does not mutate the active peer configuration", async () => {
+  let connections = 0, mutations = 0, verified = 0;
+  const rpc = async (request: Record<string, unknown>) => {
+    switch (request.operation) {
+      case "connect": connections++; return { phase: "connected" };
+      case "overview": return {
+        folders: [{ id: "encrypted", label: "Encrypted", readOnly: true, encrypted: true, needsPassword: true }],
+        folderSyncStates: [], connectedVia: "native", transportKind: "direct-tcp" };
+      case "verifyFolderPassword":
+        verified++;
+        assert.equal(request.folderId, "encrypted");
+        if (request.password !== "valid") throw new Error("Encryption password does not match this folder.");
+        return { verified: true };
+      case "updateFolderPasswords": mutations++; throw new Error("Password trial must not change live session state.");
+      default: throw new Error("Unexpected operation " + String(request.operation));
+    }
+  };
+  const session = await createServiceOwnedSession(rpc, { remoteId: "peer" } as never);
+  try {
+    await assert.rejects(session.verifyFolderPassword!("encrypted", "incorrect"), /does not match/);
+    await session.verifyFolderPassword!("encrypted", "valid");
+    assert.equal(connections, 1);
+    assert.equal(mutations, 0);
+    assert.equal(verified, 2);
+    assert.equal(session.isClosed(), false);
+  } finally { await session.close(); }
+});
+
 test("Android session forwards new folder credentials to the live BEP peer without reconnecting", async () => {
   let connected = 0;
   let passwords: Record<string, string> = {};
@@ -389,6 +417,33 @@ test("replayed stale native status cannot indefinitely postpone a stalled connec
   try {
     await assert.rejects(connecting, /stopped reporting connection progress/);
   } finally { clearInterval(replay); }
+});
+
+test("silent push channel confirms recovered native peer through one bounded status probe", { timeout: 3000 }, async () => {
+  let connects = 0, statuses = 0;
+  const rpc = async (request: Record<string, unknown>) => {
+    if (request.operation === "connect") {
+      connects++;
+      return { phase: "reconnecting" };
+    }
+    if (request.operation === "status") {
+      statuses++;
+      return statuses === 1
+        ? { phase: "reconnecting", peerPhase: "starting", active: true, revision: 1 }
+        : { phase: "connected", peerPhase: "connected", active: true, revision: 2 };
+    }
+    if (request.operation === "overview") return {
+      folders: [], folderSyncStates: [], connectedVia: "synthetic",
+      transportKind: "direct-tcp",
+    };
+    throw new Error("Unexpected service operation.");
+  };
+  const session = await createServiceOwnedSession(rpc, { remoteId: "peer" } as never,
+    undefined, 60_000, async () => () => undefined, 60);
+  try {
+    assert.equal(connects, 1, "A dropped push event may not trigger a competing peer dial.");
+    assert.ok(statuses >= 2, "The watchdog checks current authoritative service status before failing.");
+  } finally { await session.close(); }
 });
 
 test("a transient service reconnect is acknowledged by pushed status without redialing", async () => {

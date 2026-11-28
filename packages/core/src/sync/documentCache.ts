@@ -670,7 +670,7 @@ class DocumentCache {
     };
   }
 
-  private async connectFolder(folder: { id: string; label: string; password?: string }) {
+  private async connectFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean }) {
     if (!this.options.enabled()) throw new Error("Document storage is unavailable.");
     if (this.migrating.has(folder.id) || this.active.get(folder.id)) {
       throw new Error("Wait for this folder’s transfers to finish before moving it.");
@@ -684,7 +684,7 @@ class DocumentCache {
     }
   }
 
-  private async migrateFolder(folder: { id: string; label: string; password?: string }): Promise<void> {
+  private async migrateFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean }): Promise<void> {
     let registered = (await this.registrations()).find(value => value.id === folder.id);
     await this.request({ operation: "register", ...folder });
     if (registered?.downloads) return;
@@ -851,7 +851,7 @@ class DocumentCache {
   api() {
     return {
       platformAdapter: this.platformAdapter(),
-      connectFolder: (folder: { id: string; label: string; password?: string }) => this.connectFolder(folder),
+      connectFolder: (folder: { id: string; label: string; password?: string; createdLocally?: boolean }) => this.connectFolder(folder),
       disconnectFolder: (folderId: string) => this.disconnectFolder(folderId),
       syncFolders: (folders: FolderInfo[], passwords: Record<string, string>) =>
         this.syncFolders(folders, passwords),

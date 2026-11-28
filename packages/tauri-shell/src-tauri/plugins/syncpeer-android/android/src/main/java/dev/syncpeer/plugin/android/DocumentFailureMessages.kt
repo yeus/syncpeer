@@ -54,6 +54,10 @@ internal fun documentStorageFailureCategory(error: Throwable): String {
     messages.any { it.contains("Invalid remembered credential") } -> "remembered-secret-invalid"
     chain.any { it.javaClass.simpleName == "AEADBadTagException" } -> "protected-secret-decryption"
     messages.any { it.contains("Replica root is busy", ignoreCase = true) } -> "replica-lock"
+    chain.any { it.javaClass.simpleName == "TimeoutException" } -> "runtime-timeout"
+    messages.any { it.contains("Document vault is locked", ignoreCase = true) } -> "vault-locked"
+    messages.any { it.contains("document runtime unavailable", ignoreCase = true) ||
+      it.contains("storage service is unavailable", ignoreCase = true) } -> "runtime-unavailable"
     messages.any { it.contains("permission denied", ignoreCase = true) } -> "permission"
     else -> "other"
   }
@@ -68,5 +72,13 @@ internal fun documentCommandFailureMessage(error: Throwable): String {
     if (message != null && message in safeDocumentFailureMessages) return message
     current = current.cause
   }
-  return "Document operation failed. Check the vault and Android System WebView."
+  return when (documentStorageFailureCategory(error)) {
+    "vault-locked" -> "Unlock Syncpeer's protected local storage before saving folder passwords."
+    "runtime-timeout" -> "Syncpeer's document service timed out. The current peer connection was not changed."
+    "runtime-unavailable" -> DOCUMENT_RUNTIME_RESTARTING_MESSAGE
+    "protected-metadata-key-missing", "protected-metadata-key-invalid",
+    "protected-secret-decryption", "keystore-alias-missing" ->
+      "Protected local storage could not be opened. Check Syncpeer storage settings."
+    else -> "Document operation failed. Check the vault and Android System WebView."
+  }
 }

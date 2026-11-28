@@ -300,7 +300,7 @@ export const createInitialState = (persisted = loadPersistedState()) => {
     : initialConnection.deviceName;
   const savedDevices = normalizeSavedDevices(persisted?.savedDevices);
   return {
-    localFolders: [] as (FolderInfo & { browseOnly?: boolean })[],
+    localFolders: [] as (FolderInfo & { browseOnly?: boolean; downloads?: boolean; createdLocally?: boolean })[],
     activeTab:
       persisted?.activeTab === "devices" ||
       persisted?.activeTab === "folders" ||
@@ -384,6 +384,7 @@ export const createInitialState = (persisted = loadPersistedState()) => {
       downloadedFiles: [] as CachedFileRecord[],
       cachedFileKeys: new Set<string>(),
       staleFileKeys: new Set<string>(),
+      localCopyFolderIds: new Set<string>(),
       showDownloadedFiles: false,
       isLoadingDownloadedFiles: false,
       isDownloading: false,
@@ -774,15 +775,32 @@ export const consentedRemoteFolders = (state: AppState, folders: AppState["sessi
   return folders.filter(folder => state.approvals.syncApprovedFolderKeys.has(`${source}:${folder.id.trim()}`));
 };
 
+const hasRetainedLocalCopy = (state: AppState, folderId: string) =>
+  state.favorites.localCopyFolderIds.has(folderId) ||
+  [...state.favorites.cachedFileKeys, ...state.favorites.staleFileKeys]
+    .some(key => key.startsWith(`${folderId}:`));
+
+const rootEntry = (folder: AppState["session"]["folders"][number]) =>
+  ({ id: folder.id, name: folderDisplayName(folder), readOnly: folder.readOnly, stats: folder.stats });
+
+export const withdrawnLocalFolderEntries = (state: AppState) => {
+  if (!state.session.isConnected) return [];
+  const offered = new Set(state.session.folders.map(folder => folder.id));
+  return state.localFolders.filter(folder => !folder.createdLocally && !offered.has(folder.id) &&
+    hasRetainedLocalCopy(state, folder.id))
+    .map(rootEntry).sort((a, b) => a.name.localeCompare(b.name));
+};
+
 export const rootFolderEntries = (state: AppState) => {
   const offered = consentedRemoteFolders(state, state.session.folders);
-  const blocked = new Set(state.session.folders.filter(folder => !offered.some(approved => approved.id === folder.id))
-    .map(folder => folder.id));
-  const local = state.localFolders.filter(folder => !blocked.has(folder.id));
+  const blocked = new Set(state.session.folders.filter(folder =>
+    !offered.some(approved => approved.id === folder.id)).map(folder => folder.id));
+  // Offline snapshots are not proof that a share was withdrawn. Keep known
+  // local roots visible while disconnected, but isolate them when connected.
+  const local = state.localFolders.filter(folder => !blocked.has(folder.id) &&
+    (!state.session.isConnected || folder.createdLocally === true));
   return [...new Map([...local, ...offered].map(folder => [folder.id, folder])).values()]
-    .map(folder => ({ id: folder.id, name: folderDisplayName(folder),
-      readOnly: folder.readOnly, stats: folder.stats }))
-    .sort((left, right) => left.name.localeCompare(right.name));
+    .map(rootEntry).sort((a, b) => a.name.localeCompare(b.name));
 };
 
 export const folderState = (state: AppState, folderId: string) =>

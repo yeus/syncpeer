@@ -59,6 +59,7 @@ class DeviceActionsRuntime {
     private readonly onConfiguredPeersChanged?: () => void,
   ) {}
 
+  private passwordChanges: Promise<void> = Promise.resolve();
   private updateFolderPasswordDraft = (folderId: string, password: string) => {
     this.state.passwords.drafts = {
       ...this.state.passwords.drafts,
@@ -66,7 +67,7 @@ class DeviceActionsRuntime {
     };
   };
 
-  private changeFolderPassword = async (folderId: string, password: string) => {
+  private changeFolderPassword = (folderId: string, password: string) => {
     const scope = activeFolderPasswordScopeDeviceId(this.state);
     const scopedKey = folderPasswordScopedKey(scope, folderId);
     const statusKey = `${scope}:${folderId}`;
@@ -74,52 +75,67 @@ class DeviceActionsRuntime {
       ...this.state.passwords.unlockStatusByFolder,
       [statusKey]: { phase: password ? "unlocking" : "waiting-for-peer", message: "" },
     };
-    const next = { ...this.state.passwords.saved };
-    delete next[folderId];
-    if (scopedKey) delete next[scopedKey];
-    if (password) next[scopedKey || folderId] = password;
-    try {
-      if (!this.savePasswords) throw new Error("Protected credential storage is unavailable.");
-      await this.savePasswords(next);
-      this.state.passwords.saved = next;
-      if (!password) this.state.passwords.drafts = { ...this.state.passwords.drafts, [folderId]: "" };
-      await this.sessionStore.actions.setFolderPasswords(activeFolderPasswords(this.state));
-      if (!this.state.session.isConnected) {
+    // Serialize rapid retries. Never persist a candidate password before the
+    // authenticated BEP session has verified it against the folder token.
+    const task = this.passwordChanges.then(async () => {
+      const original = { ...this.state.passwords.saved };
+      const next = { ...original };
+      delete next[folderId];
+      if (scopedKey) delete next[scopedKey];
+      const needsVerification = Boolean(password && password !== activeFolderPasswords(this.state)[folderId]);
+      if (password) next[scopedKey || folderId] = password;
+      const verified = activeFolderPasswords({ ...this.state,
+        passwords: { ...this.state.passwords, saved: next },
+      });
+      try {
+        if (!this.savePasswords) throw new Error("Protected credential storage is unavailable.");
+        if (needsVerification && !this.state.session.isConnected) {
+          this.state.passwords.unlockStatusByFolder[statusKey] = {
+            phase: "waiting-for-peer", message: "Connect to the peer to verify this password before saving it.",
+          };
+          return;
+        }
+        if (needsVerification) {
+          // The trial is performed and rolled back inside the already-open
+          // authenticated session. No background handoff or peer dial occurs.
+          await this.client.verifyFolderPassword(folderId, verified);
+        }
+        await this.savePasswords(next);
+        this.state.passwords.saved = next;
+        if (!password) this.state.passwords.drafts = { ...this.state.passwords.drafts, [folderId]: "" };
+        await this.sessionStore.actions.setFolderPasswords(activeFolderPasswords(this.state));
+        // This is an in-place metadata refresh; no peer disconnect is needed.
+        if (this.state.session.isConnected) {
+          try {
+            await this.sessionStore.actions.refreshOverview(connectionDetails(this.state));
+            applySessionState(this.state, this.sessionStore.getState());
+            saveCurrentOfflineState(this.state, scope);
+          } catch (error) {
+            pushSessionLog(this.state, "warning", "folder_password.overview.retry",
+              "Credential was updated; folder metadata will refresh on the next connection.",
+              { category: error instanceof Error ? error.name : "other" });
+          }
+        }
         this.state.passwords.unlockStatusByFolder[statusKey] = {
-          phase: "waiting-for-peer", message: "Password saved. Connect to the peer to verify it.",
+          phase: password && this.state.session.isConnected ? "unlocked" : "waiting-for-peer", message: "",
         };
-        return;
+        if (password && this.state.session.currentFolderId === folderId && this.state.session.isConnected) {
+          await this.sessionStore.actions.reloadCurrentDirectory(connectionDetails(this.state))
+            .then(() => {
+              applySessionState(this.state, this.sessionStore.getState());
+              return loadDirectorySideEffects(this.state, this.client);
+            }).catch(() => undefined);
+        }
+      } catch (error) {
+        this.state.passwords.unlockStatusByFolder[statusKey] = {
+          phase: "error", message: error instanceof Error ? error.message : String(error),
+        };
+        reportActionError(this.state, "folder_password.save.failed", error, { folderId });
+        throw error;
       }
-      // A new credential must be verified against a fresh BEP folder overview,
-      // not against the cached 'needsPassword' flag from the previous session.
-      await this.sessionStore.actions.refreshOverview(connectionDetails(this.state));
-      applySessionState(this.state, this.sessionStore.getState());
-      saveCurrentOfflineState(this.state, scope);
-      const folder = this.state.session.folders.find(item => item.id === folderId);
-      if (password && (!folder || folder.needsPassword || folder.passwordError)) {
-        // Only an explicit BEP token mismatch proves that the supplied password is wrong.
-        // A stale overview or disconnected service does not.
-        throw new Error(folder?.passwordError ||
-          (folder
-            ? "Folder unlock could not be verified. The password was saved, but the peer still reports this folder locked. Reconnect and retry verification."
-            : "The connected peer no longer offers this folder."));
-      }
-      this.state.passwords.unlockStatusByFolder[statusKey] = {
-        phase: password ? "unlocked" : "waiting-for-peer", message: "",
-      };
-      if (password && this.state.session.currentFolderId === folderId) {
-        await this.sessionStore.actions.reloadCurrentDirectory(connectionDetails(this.state));
-        applySessionState(this.state, this.sessionStore.getState());
-        await loadDirectorySideEffects(this.state, this.client);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.state.passwords.unlockStatusByFolder[statusKey] = {
-        phase: "error", message,
-      };
-      reportActionError(this.state, "folder_password.save.failed", error, { folderId });
-      throw error;
-    }
+    });
+    this.passwordChanges = task.then(() => undefined, () => undefined);
+    return task;
   };
 
   private addSavedDevice = () => {

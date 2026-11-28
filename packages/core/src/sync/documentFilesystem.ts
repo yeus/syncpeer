@@ -603,7 +603,7 @@ const assertNoPendingLocalRelease = async (runtime: DocumentRuntime, folderId: s
 
 const registerFolderAction = async (
   runtime: DocumentRuntime,
-  folder: { id: string; label: string; password?: string },
+  folder: { id: string; label: string; password?: string; createdLocally?: boolean },
   publishCredential = true,
 ) => {
   if (!runtime.registry) throw new Error("Folder storage is unavailable.");
@@ -617,7 +617,8 @@ const registerFolderAction = async (
     throw new Error("Folder password changes require migration.");
   }
   if (runtime.registry.getState().some(value => value.id === folder.id)) await runtime.registry.open(folder.id);
-  else await runtime.registry.add({ id: folder.id, label: folder.label, storageId: await randomStorageId(runtime) });
+  else await runtime.registry.add({ id: folder.id, label: folder.label, storageId: await randomStorageId(runtime),
+    ...(folder.createdLocally ? { createdLocally: true } : {}) });
   if (publishCredential) await publishSharedFolderCredential(runtime, folder.id, folder.label);
   return documentStatus(runtime);
 };
@@ -1422,10 +1423,11 @@ const createLifecycleActions = (runtime: DocumentRuntime) => ({
   cacheRegistrations: () => runPublishedRead(runtime, async () => {
     const vault = runtime.vault.status();
     const folders = vault.phase !== "unlocked" ? [] : runtime.registry?.getState().map(
-      ({ id, label, storageId, downloads, browseOnly }) => ({
+      ({ id, label, storageId, downloads, browseOnly, createdLocally }) => ({
         id, label, storageId,
         ...(downloads ? { downloads: true } : {}),
         ...(browseOnly ? { browseOnly: true } : {}),
+        ...(createdLocally ? { createdLocally: true } : {}),
       })) ?? [];
     return { vault, folders };
   }, "cacheRegistrations"),
@@ -1807,7 +1809,7 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
   releaseLocalCopy: (folderId: string, request: ReleaseRequest) =>
     runQueued(runtime, () => releaseLocalCopyAction(runtime, folderId, request)),
   localReleaseHistory: () => runQueued(runtime, () => runtime.vault.localReleaseHistory()),
-  register: (folder: { id: string; label: string; password?: string }) =>
+  register: (folder: { id: string; label: string; password?: string; createdLocally?: boolean }) =>
     runQueued(runtime, () => registerFolderAction(runtime, folder)),
   attachDownloads: (id: string) => runQueued(runtime, () => attachDownloadsAction(runtime, id)),
   detachDownloads: (id: string) => runQueued(runtime, () => detachDownloadsAction(runtime, id)),

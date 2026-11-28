@@ -48,7 +48,7 @@ const page = (entries: FileEntry[], request: Record<string, unknown>) => {
 };
 
 export async function executeServiceRemoteCommand(
-  session: Pick<SyncpeerSessionHandle, "remoteDeviceId" | "connectedVia" | "transportKind" | "connectionScope"> &
+  session: Pick<SyncpeerSessionHandle, "remoteDeviceId" | "connectedVia" | "transportKind" | "connectionScope" | "authoritativeFolderList"> &
     { remoteFs: RemoteReadApi },
   request: Record<string, unknown>,
 ) {
@@ -61,7 +61,8 @@ export async function executeServiceRemoteCommand(
         Promise.resolve(remoteFs.listFolderSyncStates()),
       ]);
       return { folders, device, folderSyncStates, connectedVia: session.connectedVia,
-        transportKind: session.transportKind, connectionScope: session.connectionScope };
+        transportKind: session.transportKind, connectionScope: session.connectionScope,
+        authoritativeFolderList: session.authoritativeFolderList === true };
     }
     case "listFolders": return remoteFs.listFolders();
     case "setFocusedFolder": {

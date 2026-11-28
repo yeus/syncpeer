@@ -587,3 +587,58 @@ test("a transport retry rebinds the UI after the opening action has failed", asy
   assert.equal(store.getState().remoteFs, remoteFs);
   assert.equal(store.getState().pending.connecting, false);
 });
+
+test("failed metadata refresh leaves an already authenticated transport connected", async () => {
+  const remoteFs = { listFolders: async () => [], readDir: async () => [],
+    readFileFully: async () => new Uint8Array(),
+    writeFileFully: async () => undefined, requestFolderIndex: async () => undefined,
+    setFocusedFolder: () => undefined } as RemoteFsLike;
+  let unavailable = false;
+  const store = createSyncpeerSessionStore({
+    transport: {
+      connectAndSync: async () => remoteFs,
+      connectAndGetOverview: async () => {
+        if (unavailable) throw new Error("Transient document metadata bridge unavailable");
+        return { folders: [], device: null, folderSyncStates: [],
+          connectedVia: "fixture", transportKind: "direct-tcp" as const };
+      },
+      connectAndGetFolderVersions: async () => [],
+    },
+  });
+  const options = { host: "127.0.0.1", port: 22000, deviceName: "metadata-fixture",
+    discoveryMode: "direct" as const };
+  await store.actions.connect(options);
+  unavailable = true;
+  await assert.rejects(store.actions.refreshOverview(options), /metadata bridge unavailable/);
+  assert.equal(store.getState().phase, "connected");
+  assert.equal(store.getState().remoteFs, remoteFs);
+  assert.equal(store.getState().pending.refreshingOverview, false);
+});
+
+test("authoritative empty peer folder list withdraws every folder; transient emptiness does not", async () => {
+  const folder = { id: "old", label: "Old", readOnly: false };
+  const remoteFs = { listFolders: async () => [folder], readDir: async () => [],
+    readFileFully: async () => new Uint8Array(), writeFileFully: async () => undefined,
+    requestFolderIndex: async () => undefined, setFocusedFolder: () => undefined } as RemoteFsLike;
+  let folders = [folder], authoritative = false;
+  const options = { host: "127.0.0.1", port: 22000, deviceName: "withdrawal-fixture",
+    discoveryMode: "direct" as const, remoteId: "A".repeat(52) };
+  const store = createSyncpeerSessionStore({ transport: {
+    connectAndSync: async () => remoteFs,
+    connectAndGetOverview: async () => ({
+      folders, device: null, folderSyncStates: [], connectedVia: "fixture",
+      transportKind: "direct-tcp" as const, authoritativeFolderList: authoritative,
+    }),
+    connectAndGetFolderVersions: async () => [],
+  } });
+  await store.actions.connect(options);
+  assert.deepEqual(store.getState().folders.map(item => item.id), ["old"]);
+  folders = [];
+  await store.actions.refreshOverview(options);
+  assert.deepEqual(store.getState().folders.map(item => item.id), ["old"],
+    "Unverified empty metadata cannot silently erase a previously observed offer.");
+  authoritative = true;
+  await store.actions.refreshOverview(options);
+  assert.deepEqual(store.getState().folders, [],
+    "The authenticated empty primary ClusterConfig confirms full withdrawal.");
+});

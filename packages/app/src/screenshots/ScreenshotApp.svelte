@@ -65,7 +65,7 @@
         {#if !app.session.currentFolderId}
           <button class="new-folder-action" type="button">New shared folder</button>
         {/if}
-        <FoldersTab {app} {rootFolders} {breadcrumbs} {favoriteKeys}
+        <FoldersTab {app} {rootFolders} localCopyFolders={[]} {breadcrumbs} {favoriteKeys}
           onGoToRootView={noop}
           onGoToBreadcrumb={noop}
           onOpenFolderRoot={noop}

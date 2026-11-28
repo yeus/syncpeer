@@ -64,8 +64,9 @@ export const shouldPreserveEmptyOverview = (
   state: SessionState,
   sourceDeviceId: string,
   nextFolders: unknown[],
+  authoritative = false,
 ): boolean =>
-  nextFolders.length === 0 &&
+  !authoritative && nextFolders.length === 0 &&
   state.folders.length > 0 &&
   sourceDeviceId !== "" &&
   sourceDeviceId === state.sourceDeviceId &&
@@ -78,7 +79,8 @@ export const applyOverviewToState = (
 ): { nextState: SessionState; preservedEmpty: boolean } => {
   const nextFolders = Array.isArray(overview.folders) ? overview.folders : [];
   const sourceDeviceId = resolveOverviewSourceDeviceId(overview, connectOptions);
-  const preservedEmpty = shouldPreserveEmptyOverview(state, sourceDeviceId, nextFolders);
+  const preservedEmpty = shouldPreserveEmptyOverview(state, sourceDeviceId, nextFolders,
+    overview.authoritativeFolderList === true);
   if (preservedEmpty) {
     return {
       nextState: {
@@ -117,9 +119,9 @@ export const applyOverviewToState = (
   };
 };
 
-export const ensureCurrentFolderStillExists = (state: SessionState): SessionState => {
+export const ensureCurrentFolderStillExists = (state: SessionState, authoritative = false): SessionState => {
   if (!state.directory.folderId) return state;
-  if (state.folders.length === 0) return state;
+  if (state.folders.length === 0 && !authoritative) return state;
   if (state.folders.some((folder) => folder.id === state.directory.folderId)) {
     return state;
   }

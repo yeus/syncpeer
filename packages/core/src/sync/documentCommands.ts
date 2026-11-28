@@ -224,8 +224,12 @@ function createVault({ documents, command, text }: DocumentCommandContext) {
 }
 
 function registerDocument({ documents, command, text }: DocumentCommandContext) {
+  if (command.createdLocally !== undefined && typeof command.createdLocally !== "boolean") {
+    throw new Error("Invalid folder origin.");
+  }
   return documents.register({ id: text("id"), label: text("label"),
-    ...(command.password === undefined ? {} : { password: text("password") }) });
+    ...(command.password === undefined ? {} : { password: text("password") }),
+    ...(command.createdLocally === true ? { createdLocally: true } : {}) });
 }
 
 function createDocument({ documents, command, text }: DocumentCommandContext) {

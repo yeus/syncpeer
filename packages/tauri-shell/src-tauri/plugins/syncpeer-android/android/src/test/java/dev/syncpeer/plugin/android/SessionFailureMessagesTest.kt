@@ -13,6 +13,14 @@ class SessionFailureMessagesTest {
       safeSessionError(IllegalStateException("waiting for approval of this client")))
     assertEquals("The peer connection timed out. Try again.",
       safeSessionError(IllegalStateException("connection timed out")))
+    assertEquals("Encryption password does not match this folder.",
+      safeSessionError(IllegalStateException("Encryption password does not match this folder.")))
+    assertEquals("The peer has not supplied a verification token for this encrypted folder.",
+      safeSessionError(IllegalStateException("Peer has not supplied an encryption verification token for this folder.")))
+    assertEquals("The authenticated peer is unavailable for folder-password verification.",
+      safeSessionError(IllegalStateException("No authenticated peer is available to verify a folder password.")))
+    assertEquals("Peer connection could not be established.",
+      safeSessionError(IllegalStateException("unexpected transport failure /secret/path")))
     assertEquals("Peer connection could not be established.",
       safeSessionError(IllegalStateException("unexpected transport failure")))
   }

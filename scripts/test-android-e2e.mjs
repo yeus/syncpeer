@@ -1150,9 +1150,8 @@ const runPeerConnectSmoke = async () => {
       return;
     }
     await openAndroidFolder(cdp, false, process.env.SYNCPEER_ANDROID_PEER_UNLOCK_ONLY === "1");
-    // Saving a folder password changes the service session configuration.
-    // The active BEP session is intentionally replaced; assert that the
-    // replacement reaches Connected rather than sampling a transient phase.
+    // Correct folder-password verification must preserve the authenticated
+    // peer socket and avoid replacing the active BEP session.
     await waitForUiCondition(
       cdp,
       'document.querySelector("[data-testid=connection-status]")?.textContent?.trim() === "Connected"',
@@ -1206,9 +1205,9 @@ const runPeerStartupAutoConnect = async () => {
   } finally { cdp.close(); }
 };
 /** One native service RPC. It never opens a new foreground peer socket. */
-const livePeerCommand = async (cdp, operation) =>
+const livePeerCommand = async (cdp, operation, parameters = {}) =>
   (await tauriInvoke(cdp, "syncpeer_android_session_command", {
-    request: { protocolVersion: 1, operation },
+    request: { protocolVersion: 1, operation, ...parameters },
   }, 6_000)).result;
 
 /** A successful BEP overview and current remote-folder query are mandatory. */
@@ -1292,6 +1291,70 @@ const runPeerConnectionPerformance = async () => {
   }
   console.log(`Android native authenticated connection performance (API ${androidSdkVersion()}): ${JSON.stringify(samples)}`);
 };
+/** Wrong-password retry and bounded idle memory soak against the actual native service. */
+const runPeerPasswordStability = async () => {
+  if (!targetFolderPassword) throw new Error("Encrypted peer fixture password is required.");
+  if (runAdb(["shell", "getprop", "ro.kernel.qemu"]).trim() !== "1") {
+    throw new Error("Password stability acceptance requires a disposable emulator.");
+  }
+  const cdp = await launchAndroidApp(true);
+  try {
+    await ensurePeerDocumentVault(cdp);
+    if (!await openAndroidConnection(cdp)) throw new Error("Password stability did not authenticate.");
+    await openAndroidFolder(cdp);
+    // Password entry is a foreground action. Background operation is tested
+    // separately under its intentional grace-period and sync-policy rules.
+    await assertForeground();
+    const assertReady = async () => {
+      const status = await probeAndroidConnectionReadiness(cdp);
+      if (status.authenticated !== true || status.folderReady !== true) {
+        throw new Error(`Authenticated peer regressed during folder password retries: ${JSON.stringify(status)}`);
+      }
+    };
+    await assertReady();
+    for (const wrong of ["mistyped-1", "mistyped-2", "mistyped-3", "mistyped-4"]) {
+      let rejected = false;
+      try {
+        await livePeerCommand(cdp, "verifyFolderPassword", { folderId: targetFolderId, password: wrong });
+      } catch (error) {
+        if (!/does not match|invalid password|incorrect/i.test(String(error))) throw error;
+        rejected = true;
+      }
+      if (!rejected) throw new Error("Native service accepted an incorrect folder password.");
+      await assertReady();
+    }
+    const verified = await livePeerCommand(cdp, "verifyFolderPassword",
+      { folderId: targetFolderId, password: targetFolderPassword });
+    if (verified?.verified !== true) throw new Error("Correct password was not verified.");
+    await assertReady();
+    const durationMs = Number(process.env.SYNCPEER_ANDROID_SOAK_MS ?? 120_000);
+    if (!Number.isSafeInteger(durationMs) || durationMs < 15_000 || durationMs > 600_000) {
+      throw new Error("Emulator stability soak must be 15–600 seconds.");
+    }
+    const deadline = Date.now() + durationMs;
+    const samples = [];
+    while (Date.now() < deadline) {
+      await wait(Math.min(10_000, Math.max(1, deadline - Date.now())));
+      await assertReady();
+      const raw = runAdb(["shell", "dumpsys", "meminfo", packageName], 15_000);
+      const pss = /TOTAL PSS:\s*([\d,]+)/.exec(raw)?.[1] ??
+        /^\s*TOTAL\s+([\d,]+)/m.exec(raw)?.[1];
+      if (!pss) throw new Error("Android memory sampler did not return process PSS.");
+      samples.push(Number(pss.replaceAll(",", "")));
+    }
+    const maxPss = Math.max(...samples);
+    const minPss = Math.min(...samples);
+    console.log(`Android connected password-retry memory samples (KiB): ${JSON.stringify({ samples, minPss, maxPss })}`);
+    if (maxPss > Number(process.env.SYNCPEER_ANDROID_MAX_PSS_KB ?? 900_000)) {
+      throw new Error(`Android process PSS exceeded the emulator budget: ${maxPss} KiB.`);
+    }
+    if (maxPss - minPss > Number(process.env.SYNCPEER_ANDROID_MAX_PSS_GROWTH_KB ?? 250_000)) {
+      throw new Error("Android process PSS grew excessively during idle password-retry soak.");
+    }
+    console.log("Android wrong-password trials preserved an authenticated peer through the memory soak.");
+  } finally { cdp.close(); }
+};
+
 const runPeerSwitchApproval = async () => {
   const secondDeviceId = process.env.SYNCPEER_PEER_SECOND_DEVICE_ID?.trim();
   const continuePath = process.env.SYNCPEER_PEER_SWITCH_CONTINUE_PATH?.trim();
@@ -4287,6 +4350,10 @@ const main = async () => {
   }
   if (hasArgument("--peer-connection-latency")) {
     await runPeerConnectionPerformance();
+    return;
+  }
+  if (hasArgument("--peer-password-stability")) {
+    await runPeerPasswordStability();
     return;
   }
   if (hasArgument("--peer-switch-approval")) {

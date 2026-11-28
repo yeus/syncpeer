@@ -128,6 +128,8 @@ export interface ConnectionOverview {
   folders: FolderInfo[];
   device: RemoteDeviceInfo | null;
   folderSyncStates: FolderSyncState[];
+  /** Authenticated primary ClusterConfig: even an empty list is authoritative. */
+  authoritativeFolderList?: boolean;
   connectedVia: string;
   transportKind: "direct-tcp" | "direct-quic" | "relay";
   connectionScope?: ConnectionScope;
@@ -163,6 +165,8 @@ export interface FavoriteRecord {
 export interface CachedFileStatus {
   path: string;
   available: boolean;
+  /** Cached bytes retained but the remote version is newer. */
+  stale?: boolean;
   localPath?: string;
   cachedAtMs?: number;
 }
@@ -187,7 +191,9 @@ export interface CachedFileRecord {
   localVersionKey?: string;
   /** A writer has not yet finished publishing this document. */
   localWriteOpen?: boolean;
-  syncBaseline?: { hash: string; sizeBytes: number; modifiedMs: number; versionKey?: string; localDeletion?: true };
+  syncBaseline?: { hash: string; sizeBytes: number; modifiedMs: number; versionKey?: string; remoteFingerprint?: string; localDeletion?: true };
+  /** Stale bytes are kept for block reuse, not offered as a current download. */
+  stale?: boolean;
   /** Writable providers cannot safely infer a remote baseline from local timestamps. */
   syncBaselineRequired?: boolean;
 }
@@ -304,10 +310,13 @@ export interface SyncpeerPlatformAdapter {
     options?: { signal?: AbortSignal; onProgress?: (bytes: number, total: number) => void }) =>
     Promise<{ id: string; phase: string }>;
   getCachedStatuses?: (folderId: string, paths: string[]) => Promise<CachedFileStatus[]>;
+  refreshCachedFreshness?: (folderId: string, observed: Array<{
+    path: string; sizeBytes?: number; modifiedMs?: number; remoteFingerprint?: string; deleted?: boolean;
+  }>) => Promise<void>;
   digestCachedFiles?: (files: readonly { folderId: string; path: string }[]) => Promise<CachedFileDigest[]>;
   listCachedFiles?: () => Promise<CachedFileRecord[]>;
   listLocalDirectory?: (folderId: string, path: string) => Promise<FileEntry[] | null>;
-  openCachedFile?: (folderId: string, path: string) => Promise<void>;
+  openCachedFile?: (folderId: string, path: string, previewStale?: boolean) => Promise<void>;
   openCachedFileDirectory?: (folderId: string, path: string) => Promise<void>;
   openCachedDirectory?: (folderId: string, path: string) => Promise<void>;
   removeCachedFile?: (folderId: string, path: string) => Promise<boolean>;
@@ -374,6 +383,9 @@ export interface SyncpeerBrowserClient {
   acknowledgeCachedSync?: SyncpeerPlatformAdapter["acknowledgeCachedSync"];
   connectAndSync: (options: ConnectOptions) => Promise<RemoteFsLike>;
   connectAndGetOverview: (options: ConnectOptions) => Promise<ConnectionOverview>;
+  /** Verify a candidate against the authenticated peer without replacing its socket
+   * or altering the persisted/background credentials. Always roll back the trial. */
+  verifyFolderPassword: (folderId: string, folderPasswords: Record<string, string>) => Promise<FolderInfo>;
   connectAndGetFolderVersions: (options: ConnectOptions) => Promise<FolderSyncState[]>;
   discoverLocalDevices: (options?: { timeoutMs?: number }) => Promise<LocalDiscoveredDevice[]>;
   /** Independent TLS/QUIC identity checks; never changes the live BEP session. */
@@ -429,10 +441,11 @@ export interface SyncpeerBrowserClient {
   listServiceTransferJobs?: () => Promise<ServiceTransferJobStatus[]>;
   cancelServiceTransferJob?: (id: string) => Promise<void>;
   getCachedStatuses: (folderId: string, paths: string[]) => Promise<CachedFileStatus[]>;
+  refreshCachedFreshness?: NonNullable<SyncpeerPlatformAdapter["refreshCachedFreshness"]>;
   digestCachedFiles?: (files: readonly { folderId: string; path: string }[]) => Promise<CachedFileDigest[]>;
   listCachedFiles: () => Promise<CachedFileRecord[]>;
   listLocalDirectory: (folderId: string, path: string) => Promise<FileEntry[] | null>;
-  openCachedFile: (folderId: string, path: string) => Promise<void>;
+  openCachedFile: (folderId: string, path: string, previewStale?: boolean) => Promise<void>;
   openCachedFileDirectory: (folderId: string, path: string) => Promise<void>;
   openCachedDirectory: (folderId: string, path: string) => Promise<void>;
   removeCachedFile: (folderId: string, path: string) => Promise<boolean>;
@@ -600,6 +613,7 @@ const toConnectionOverview = async (
     folderSyncStates,
     connectedVia: session.connectedVia,
     transportKind: session.transportKind,
+    authoritativeFolderList: session.authoritativeFolderList === true,
     connectionScope: session.connectionScope,
   };
 };
@@ -684,6 +698,7 @@ type SessionRuntime = {
     | "connectAndSync"
     | "connectAndGetOverview"
     | "connectAndGetFolderVersions"
+    | "verifyFolderPassword"
     | "disconnect"
     | "releaseLocalCopy"
     | "setForeground"
@@ -2001,6 +2016,21 @@ function subscribePeerStatusImpl(
   };
 }
 
+async function verifyFolderPasswordInSession(
+  ctx: SessionContext, lifecycle: ConnectionLifecycle<ConnectOptions>,
+  folderId: string, folderPasswords: Record<string, string>,
+): Promise<FolderInfo> {
+  const session = lifecycle.getSession();
+  if (!session || session.isClosed() || !session.verifyFolderPassword) {
+    throw new Error("Connect to the authenticated peer before verifying a folder password.");
+  }
+  const folder = (await session.remoteFs.listFolders()).find(item => item.id === folderId);
+  if (!folder || !folder.encrypted) throw new Error("Connected peer does not offer this encrypted folder.");
+  await session.verifyFolderPassword(folderId, folderPasswords[folderId] ?? "");
+  if (session.isClosed()) throw new Error("Peer disconnected during folder-password verification.");
+  return folder;
+}
+
 function createSessionController(ctx: SessionContext): SessionRuntime {
   const lifecycle = createSessionLifecycle(ctx, (connectOptions, signal) =>
     openSessionImpl(ctx, () => lifecycle, connectOptions, signal));
@@ -2014,6 +2044,8 @@ function createSessionController(ctx: SessionContext): SessionRuntime {
         connectAndGetOverviewImpl(ctx, lifecycle, connectOptions),
       connectAndGetFolderVersions: (connectOptions) =>
         connectAndGetFolderVersionsImpl(ctx, lifecycle, connectOptions),
+      verifyFolderPassword: (folderId, passwords) =>
+        verifyFolderPasswordInSession(ctx, lifecycle, folderId, passwords),
       disconnect: () => disconnectSessionImpl(ctx, lifecycle),
       releaseLocalCopy: (folderId, mode, confirmedText) =>
         releaseLocalCopyImpl(ctx, lifecycle, folderId, mode, confirmedText),
@@ -2381,6 +2413,10 @@ function createCacheDataApi(platformAdapter: SyncpeerPlatformAdapter) {
       platformAdapter.getCachedStatuses
         ? platformAdapter.getCachedStatuses(folderId, paths)
         : throwMissingAdapter("getCachedStatuses"),
+    refreshCachedFreshness: platformAdapter.refreshCachedFreshness
+      ? (folderId: string, observed: Parameters<NonNullable<SyncpeerPlatformAdapter["refreshCachedFreshness"]>>[1]) =>
+          platformAdapter.refreshCachedFreshness!(folderId, observed)
+      : undefined,
     digestCachedFiles: platformAdapter.digestCachedFiles
       ? (files: Parameters<NonNullable<SyncpeerPlatformAdapter["digestCachedFiles"]>>[0]) =>
           platformAdapter.digestCachedFiles!(files)
@@ -2396,9 +2432,9 @@ function createCacheDataApi(platformAdapter: SyncpeerPlatformAdapter) {
 
 function createCachedFileApi(platformAdapter: SyncpeerPlatformAdapter) {
   return {
-    openCachedFile: async (folderId: string, path: string): Promise<void> =>
+    openCachedFile: async (folderId: string, path: string, previewStale = false): Promise<void> =>
       platformAdapter.openCachedFile
-        ? platformAdapter.openCachedFile(folderId, path)
+        ? platformAdapter.openCachedFile(folderId, path, previewStale)
         : throwMissingAdapter("openCachedFile"),
     openCachedFileDirectory: async (folderId: string, path: string): Promise<void> =>
       platformAdapter.openCachedFileDirectory

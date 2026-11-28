@@ -351,7 +351,8 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         // only safe cause classes and operation for production incident reports.
         DiagnosticLogJournal.recordNative(activity.applicationContext,
           "native.document.bridge_failed", "error",
-          JSONObject().put("operation", operation).put("exceptionTypes", types))
+           JSONObject().put("operation", operation).put("exceptionTypes", types)
+             .put("failureCategory", documentStorageFailureCategory(error)))
         if (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
           android.util.Log.w("SyncpeerRuntime", "document command failed: $types")
         invoke.reject(documentCommandFailureMessage(error))

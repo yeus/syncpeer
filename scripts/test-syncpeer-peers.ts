@@ -28,6 +28,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { createCiphertextReplica, deriveUntrustedFolderCrypto, writeEncryptedDiskFile,
   loadCiphertextDiskMetadata, readCiphertextBlock, createOwnedDeviceIdentity,
   createOwnedRecoveryKit } from "@syncpeer/core/filesystem";
+import { createLanFixture, generateSyncthingIdentity } from "./lan-test/syncthing.ts";
+import { sameDeviceId } from "../packages/core/src/ui/helpers.ts";
 import { memoryDocumentStorage, memoryReplicaStorage } from "./lan-test/replica-storage.ts";
 
 async function createTestPeerIdentity(root: string, name: string) {
@@ -825,6 +827,141 @@ test("an incoming browse-only peer echoes offered folders after its initial empt
       await rm(root, { recursive: true, force: true });
     }
   });
+
+test("live authenticated folder withdrawal and re-share reconcile on the same TLS connection", { timeout: 15000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "syncpeer-live-withdrawal-"));
+  let listener: Awaited<ReturnType<typeof listenNodePeer>> | undefined;
+  let sourceSession: SyncpeerSessionHandle | undefined;
+  let browserSession: SyncpeerSessionHandle | undefined;
+  try {
+    const [source, browser] = await Promise.all([
+      createTestPeerIdentity(root, "source"), createTestPeerIdentity(root, "browser"),
+    ]);
+    const accepted = Promise.withResolvers<SyncpeerSessionHandle>();
+    listener = await listenNodePeer({
+      ...browser, host: "127.0.0.1", port: 0,
+      expectedDeviceId: source.deviceId, sharedFolders: [], timeoutMs: 3000,
+      onSession: session => { browserSession = session; accepted.resolve(session); },
+    });
+    const adapter = createNodeHostAdapter();
+    let initialConfig: BepClusterConfig | undefined;
+    let sendConfig: ((config: BepClusterConfig) => Promise<void>) | undefined;
+    const sourceClient = createSyncpeerCoreClient({ ...adapter, connectTls: async options => {
+      const socket = await adapter.connectTls(options);
+      let hello = true;
+      const parser = new FrameParser((type, message) => {
+        if (type === MessageTypeValues.CLUSTER_CONFIG &&
+          (message as BepClusterConfig).folders?.some(folder => folder.id === "shared-folder")) {
+          initialConfig = message as BepClusterConfig;
+        }
+      });
+      sendConfig = config => socket.write(encodeMessageFrame(
+        MessageTypeValues.CLUSTER_CONFIG, ClusterConfig, config, 0));
+      return {
+        close: () => socket.close(), read: size => socket.read(size),
+        peerCertificateDer: () => socket.peerCertificateDer(),
+        write: async bytes => { if (hello) hello = false; else parser.feed(bytes); await socket.write(bytes); },
+      };
+    } });
+    sourceSession = await sourceClient.openSession({
+      ...source, host: "127.0.0.1", port: listener.port,
+      expectedDeviceId: browser.deviceId, discoveryMode: "direct", timeoutMs: 3000,
+      sharedFolders: [{ id: "shared-folder", encryption: { mode: "plaintext" } }],
+    });
+    browserSession = await accepted.promise;
+    assert.ok(initialConfig?.folders?.some(folder => folder.id === "shared-folder"));
+    assert.deepEqual((await browserSession.remoteFs.listFolders()).map(folder => folder.id), ["shared-folder"]);
+
+    // Syncthing's Secondary ClusterConfig is a connection-ready notification,
+    // not a replacement for the primary folder advertisement.
+    await sendConfig!({ secondary: true, folders: [] });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual((await browserSession.remoteFs.listFolders()).map(folder => folder.id), ["shared-folder"]);
+
+    await sendConfig!({ folders: [] });
+    const waitForFolders = async (expected: string[]) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const ids = (await browserSession!.remoteFs.listFolders()).map(folder => folder.id);
+        if (JSON.stringify(ids) === JSON.stringify(expected)) return;
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.deepEqual((await browserSession!.remoteFs.listFolders()).map(folder => folder.id), expected);
+    };
+    await waitForFolders([]);
+    assert.equal(browserSession.isClosed(), false, "Withdrawal must not close the authenticated socket");
+    await sendConfig!(initialConfig!);
+    await waitForFolders(["shared-folder"]);
+    assert.equal(browserSession.isClosed(), false, "Re-sharing must work without reconnecting");
+  } finally {
+    await sourceSession?.close();
+    await browserSession?.close();
+    await listener?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("real Syncthing removes and re-offers a folder across live configuration changes", { timeout: 60000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "syncpeer-syncthing-unshare-"));
+  let fixture: Awaited<ReturnType<typeof createLanFixture>> | undefined;
+  let session: SyncpeerSessionHandle | undefined;
+  try {
+    const identity = generateSyncthingIdentity(path.join(root, "browser"));
+    const peer = { deviceId: identity.deviceId, certPem: await readFile(identity.certPath, "utf8"),
+      keyPem: await readFile(identity.keyPath, "utf8") };
+    fixture = await createLanFixture({
+      root: path.join(root, "syncthing-fixture"), serverHost: "127.0.0.1",
+      trustedDeviceId: peer.deviceId, mode: "direct", publicNetwork: false, includeBlob: false,
+    });
+    const open = () => createNodeSyncpeerClient().openSession({
+      ...peer, host: "127.0.0.1", port: fixture!.fixture.directPort,
+      expectedDeviceId: fixture!.fixture.remoteDeviceId, discoveryMode: "direct", timeoutMs: 8000,
+    });
+    const api = async (method: "GET" | "POST", pathname: string, body?: unknown) => {
+      const response = await fetch(fixture!.syncGuiUrl + pathname, {
+        method,
+        headers: { "X-API-Key": fixture!.apiKey, ...(body ? { "Content-Type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(response.ok, true, `Syncthing API ${method} ${pathname}: ${response.status}`);
+      const text = await response.text();
+      return text ? JSON.parse(text) as Record<string, unknown> : {};
+    };
+    const folderId = fixture.fixture.folderId;
+    const pathName = "/rest/config/folders/" + encodeURIComponent(folderId);
+    const original = await api("GET", pathName);
+    const devices = original.devices as Array<{ deviceID: string }>;
+    assert.ok(devices.some(device => sameDeviceId(device.deviceID, peer.deviceId)));
+    session = await open();
+    assert.ok((await session.remoteFs.listFolders()).some(folder => folder.id === folderId));
+
+    const waitFor = async (expected: boolean, limitMs = 6000) => {
+      const deadline = Date.now() + limitMs;
+      while (Date.now() < deadline) {
+        if (session!.isClosed()) return !expected;
+        const offered = (await session!.remoteFs.listFolders()).some(folder => folder.id === folderId);
+        if (offered === expected) return true;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      return false;
+    };
+    await api("POST", "/rest/config/folders", {
+      ...original, devices: devices.filter(device => !sameDeviceId(device.deviceID, peer.deviceId)),
+    });
+    assert.ok(await waitFor(false), "Syncthing must withdraw the folder or close the session on unshare");
+    await api("POST", "/rest/config/folders", original);
+    if (!await waitFor(true, 2500)) {
+      await session.close();
+      session = await open();
+    }
+    assert.ok((await session.remoteFs.listFolders()).some(folder => folder.id === folderId),
+      "Syncthing must advertise the folder again after sharing is restored");
+  } finally {
+    await session?.close();
+    await fixture?.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 // Regression for credentials arriving after the initial encrypted BEP index.
 test("locked encrypted folders unlock from cached indexes without a reconnect",

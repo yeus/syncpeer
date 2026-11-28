@@ -15,6 +15,7 @@ import {
   downloadButtonLabel,
   readLegacySensitiveState,
   rootFolderEntries,
+  withdrawnLocalFolderEntries,
   consentedRemoteFolders,
   connectionDetails,
   persistState,
@@ -366,14 +367,25 @@ test("peer updates preserve the directory currently browsed from local storage",
   assert.equal(state.session.currentFolderId, "photos");
 });
 
-test("local folder roots remain visible when switching peers or disconnecting", () => {
+test("confirmed withdrawn roots are hidden unless they retain local bytes; offline is different", () => {
   const app = createInitialState(null);
   app.localFolders = [{ id: "photos", label: "Photos", readOnly: false }];
+  app.localFolders.push({ id: "mine", label: "Mine", readOnly: false, createdLocally: true });
   applySessionState(app, { ...createInitialSessionState(), phase: "connected",
     folders: [{ id: "music", label: "Music", readOnly: false }] });
-  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Music", "Photos"]);
+  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Music"]);
+  assert.deepEqual(withdrawnLocalFolderEntries(app), [],
+    "An empty registration must not clutter the connected peer's folders.");
+  app.favorites.localCopyFolderIds.add("photos");
+  assert.deepEqual(withdrawnLocalFolderEntries(app).map(folder => folder.name), ["Photos"]);
+  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Music"]);
   applySessionState(app, createInitialSessionState());
-  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Photos"]);
+  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Photos"]);
+  assert.deepEqual(withdrawnLocalFolderEntries(app), [], "Offline is not withdrawal.");
+  applySessionState(app, { ...createInitialSessionState(), phase: "connected",
+    folders: [{ id: "photos", label: "Photos", readOnly: false }] });
+  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Photos"]);
+  assert.deepEqual(withdrawnLocalFolderEntries(app), [], "Re-sharing restores the normal folder row.");
 });
 
 test("an authorization peer error opens the remote approval prompt", () => {

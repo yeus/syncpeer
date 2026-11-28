@@ -58,6 +58,7 @@ const commandSchemas = [
   command("status", {}),
   command("overview", {}),
   command("updateFolderPasswords", { folderPasswords: z.record(idText, z.string().max(4096)) }),
+  command("verifyFolderPassword", { folderId: idText, password: z.string().min(1).max(4096) }),
   command("listFolders", {}),
   command("setFocusedFolder", { folderId: idText.nullable() }),
   command("requestFolderIndex", { folderId: idText }),
@@ -116,6 +117,7 @@ export const overviewResponseSchema = z.looseObject({
   folders: z.array(folderInfo), device: remoteDevice.optional(),
   folderSyncStates: z.array(folderSyncState), connectedVia: z.string(),
   transportKind: z.enum(["direct-tcp", "direct-quic", "relay"]),
+  authoritativeFolderList: z.boolean().optional(),
   connectionScope: connectionScope.optional(),
 });
 
@@ -154,6 +156,7 @@ const responseSchemas: Record<string, z.ZodType> = {
   disconnect: z.looseObject({ phase: z.string() }),
   status: serviceStatusResponseSchema,
   updateFolderPasswords: z.looseObject({ updated: z.literal(true) }),
+  verifyFolderPassword: z.looseObject({ verified: z.literal(true) }),
   overview: overviewResponseSchema,
   listFolders: z.array(folderInfo),
   setFocusedFolder: z.looseObject({ focused: z.string().nullable() }),

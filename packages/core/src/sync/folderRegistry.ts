@@ -11,6 +11,8 @@ export interface FolderRegistration {
   downloads?: boolean;
   /** Kept for remote browsing, but excluded from automatic local-copy attachment. */
   browseOnly?: boolean;
+  /** User created this root on the device; never interpret its absence from a peer as withdrawal. */
+  createdLocally?: boolean;
 }
 
 export interface RegisteredFolderState extends FolderRegistration {
@@ -34,10 +36,12 @@ export const validateRegistrations = (values: FolderRegistration[]) => {
     if (roots.has(value.storageId)) throw new Error("Storage root is already registered.");
     ids.add(value.id); roots.add(value.storageId);
     if (value.downloads !== undefined && typeof value.downloads !== "boolean" ||
-      value.browseOnly !== undefined && typeof value.browseOnly !== "boolean" ||
+       value.browseOnly !== undefined && typeof value.browseOnly !== "boolean" ||
+       value.createdLocally !== undefined && typeof value.createdLocally !== "boolean" ||
       value.downloads && value.browseOnly) throw new Error("Invalid folder copy registration.");
     return { id: value.id, label: value.label, storageId: value.storageId,
-      ...(value.downloads ? { downloads: true } : {}), ...(value.browseOnly ? { browseOnly: true } : {}) };
+       ...(value.downloads ? { downloads: true } : {}), ...(value.browseOnly ? { browseOnly: true } : {}),
+       ...(value.createdLocally ? { createdLocally: true } : {}) };
   });
 };
 
@@ -129,21 +133,24 @@ export function createFolderRegistry(dependencies: {
     attachDownloads: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
       const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, downloads: true };
+        storageId: entry.config.storageId, downloads: true,
+        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
     }),
     detachDownloads: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
       if (!entry.config.downloads) return;
-      const config = { id: entry.config.id, label: entry.config.label, storageId: entry.config.storageId };
+      const config = { id: entry.config.id, label: entry.config.label, storageId: entry.config.storageId,
+        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
     }),
     markBrowseOnly: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
       const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, browseOnly: true };
+        storageId: entry.config.storageId, browseOnly: true,
+        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
       await stopEntry(entry);
@@ -154,7 +161,8 @@ export function createFolderRegistry(dependencies: {
         throw new Error("Local copy release is unavailable for this folder.");
       }
       const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, browseOnly: true };
+        storageId: entry.config.storageId, browseOnly: true,
+        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
       await dependencies.commitRelease([...entries.values()].map(value => value === entry ? config : value.config), record);
       entry.config = config; notify();
       await stopEntry(entry);

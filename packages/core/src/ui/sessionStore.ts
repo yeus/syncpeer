@@ -150,7 +150,7 @@ const applyConnectResult = (
         connecting: false,
       },
       requestEpoch: nextEpoch,
-    });
+    }, overview.authoritativeFolderList === true);
   });
 };
 
@@ -169,7 +169,7 @@ const pollFoldersPopulated = async (
       ctx.setState((current) => {
         if (current.requestEpoch !== nextEpoch) return current;
         const applied = applyOverviewToState(current, polled, options);
-        return ensureCurrentFolderStillExists(applied.nextState);
+        return ensureCurrentFolderStillExists(applied.nextState, polled.authoritativeFolderList === true);
       });
       return {
         folderCount: Array.isArray(polled.folders) ? polled.folders.length : 0,
@@ -338,7 +338,7 @@ const applyRefreshedOverview = (
       ...applied.nextState,
       phase: "connected",
       pending: { ...applied.nextState.pending, refreshingOverview: false },
-    });
+    }, overview.authoritativeFolderList === true);
     const nextVersionKey = nextState.directory.folderId
       ? folderVersionKey(nextState, nextState.directory.folderId)
       : "";
@@ -371,7 +371,10 @@ const failRefresh = (
       ? current
       : {
           ...current,
-          phase: "error",
+          // An overview command can fail while an authenticated socket remains
+          // active (for example while Android's document service restarts).
+          // Do not turn a metadata failure into a peer-disconnection state.
+          phase: current.remoteFs ? "connected" : "error",
           pending: { ...current.pending, refreshingOverview: false },
           lastError: message,
         },

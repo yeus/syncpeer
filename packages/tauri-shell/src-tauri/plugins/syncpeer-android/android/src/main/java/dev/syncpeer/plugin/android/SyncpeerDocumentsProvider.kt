@@ -370,8 +370,12 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
     } catch (error: Exception) {
       context?.let { app ->
         DiagnosticLogJournal.recordNative(app, "native.provider.command_failed", "warning",
-          JSONObject().put("operation", input.optString("operation").take(32))
-            .put("errorType", error.javaClass.simpleName.take(48)))
+           JSONObject().put("operation", input.optString("operation").take(32))
+             .put("errorType", error.javaClass.simpleName.take(48))
+             .put("causeTypes", generateSequence(error as Throwable?) { it.cause }.take(4)
+               .joinToString(",") { it.javaClass.simpleName.take(48) })
+             .put("failureCategory", documentStorageFailureCategory(error))
+             .put("runtimePhase", status.phase.take(24)))
       }
       if (context!!.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
         android.util.Log.w("SyncpeerRuntime", "provider ${input.optString("operation")} failed: " +

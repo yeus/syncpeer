@@ -35,6 +35,7 @@
     canBrowseLocally?: boolean;
     isFavorite: boolean;
     hasCachedRoot: boolean;
+    localOnly?: boolean;
     statsText: string;
   }
 
@@ -373,13 +374,16 @@
         <StatusChip tone="offline" small>Stale</StatusChip>
       {/if}
 
+      {#if item.kind === "root-folder" && item.localOnly}
+        <StatusChip tone="offline" small>No longer shared</StatusChip>
+      {/if}
       {#if item.kind === "root-folder" && item.encrypted}
         <StatusChip tone={item.locked ? "offline" : "online"} small>{item.lockLabel}</StatusChip>
       {/if}
       </div>
 
       {#if item.kind === "root-folder"}
-        <div class="item-meta">{item.readOnly ? "read-only" : "read-write"} | {item.statsText}</div>
+        <div class="item-meta">{item.localOnly ? "Local files retained · not offered by connected peer" : `${item.readOnly ? "read-only" : "read-write"} | ${item.statsText}`}</div>
         {#if item.encrypted}
           <div class="item-meta">receive-encrypted | {item.lockLabel}</div>
           {#if item.passwordError}
@@ -551,6 +555,7 @@
           <ExternalLink size={16} />
         </button>
       {/if}
+      {#if !item.localOnly}
       <button
         class="row-action"
         onclick={() => onToggleFavorite(item.folderId, "", item.name, "folder")}
@@ -563,6 +568,7 @@
           <Star size={16} class="favorite-star-off" />
         {/if}
       </button>
+      {/if}
     {:else if item.kind === "folder-entry"}
       {#if item.isDownloadingActive}
         <button

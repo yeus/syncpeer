@@ -804,6 +804,15 @@ class AndroidSessionRuntime {
           { waitForRemote: request.waitForRemote === true });
         return { deleted: true };
       }
+      case "verifyFolderPassword": {
+        const session = this.lifecycle.getSession();
+        if (!session || session.isClosed() || !session.verifyFolderPassword) {
+          throw new Error("No authenticated peer is available to verify a folder password.");
+        }
+        await this.transferScheduler.runInteractive(() =>
+          session.verifyFolderPassword!(String(request.folderId), String(request.password)));
+        return { verified: true };
+      }
       case "updateFolderPasswords": {
         const session = this.lifecycle.getSession();
         if (!session || session.isClosed()) throw new Error("No service-owned peer session is connected.");

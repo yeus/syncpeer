@@ -104,6 +104,28 @@ test("failed catalog persistence does not forget a configured folder", async () 
   await assert.rejects(registry.add({ ...config, id: "other" }), /storage|root/i);
 });
 
+test("locally created folder provenance survives attachment and release transitions", async () => {
+  const origin = { id: "own", label: "Own folder", storageId: "own-root", createdLocally: true as const };
+  let saved: Array<typeof origin | { id: string; label: string; storageId: string; createdLocally: true; downloads?: true; browseOnly?: true }> = [];
+  const registry = createFolderRegistry({
+    load: async () => saved, save: async configs => { saved = configs as typeof saved; },
+    open: async () => ({
+      replica: createReplicaController({ scan: async () => [], readBlock: async () => new Uint8Array() }),
+      close: async () => {},
+    }),
+  });
+  await registry.initialize();
+  await registry.add(origin, false);
+  await registry.attachDownloads(origin.id);
+  assert.equal(saved[0].createdLocally, true);
+  await registry.detachDownloads(origin.id);
+  assert.equal(saved[0].createdLocally, true);
+  await registry.markBrowseOnly(origin.id);
+  assert.equal(saved[0].createdLocally, true);
+  assert.equal(registry.getState()[0].createdLocally, true);
+  await registry.close();
+});
+
 test("closing during an opening cancels it and releases a late handle", async () => {
   const started = Promise.withResolvers<AbortSignal>();
   const release = Promise.withResolvers<void>();

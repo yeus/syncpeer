@@ -27,6 +27,7 @@
       readOnly: boolean;
       stats?: FolderInfo["stats"];
     }>;
+    localCopyFolders: Props["rootFolders"];
     favoriteKeys: Set<string>;
     onGoToRootView: () => void;
     onGoToBreadcrumb: (segment: BreadcrumbSegment) => void;
@@ -69,6 +70,7 @@
     breadcrumbs,
     rootFolders,
     favoriteKeys,
+    localCopyFolders,
     onGoToRootView,
     onGoToBreadcrumb,
     onOpenFolderRoot,
@@ -173,6 +175,17 @@
       }),
     ),
   );
+  let localCopyRows = $derived(localCopyFolders.map((folder): RootFolderItem => ({
+    kind: "root-folder", folderId: folder.id, name: folder.name, readOnly: true,
+    encrypted: Boolean(folderState(folder.id)?.encrypted),
+    lockLabel: folderLockLabel(folder.id),
+    passwordError: folderUnlockError(app, folder.id),
+    locked: isFolderLocked(folder.id),
+    canBrowseLocally: true, isFavorite: false, localOnly: true,
+    hasCachedRoot: app.favorites.cachedFileKeys.has(`${folder.id}:`),
+    statsText: folderStatsText(folder.stats),
+  })));
+  let showLocalCopies = $state(false);
 
   let entryRows = $derived.by(() =>
     entries.map(
@@ -260,11 +273,11 @@
   let showFilters = $state(false);
 
   let rootEmptyNotice = $derived(
-    folderRootEmptyNotice(app.session.isConnected, rootRows.length),
+    folderRootEmptyNotice(app.session.isConnected, rootRows.length + localCopyRows.length),
   );
 </script>
 <Panel>
-  {#if !shouldRenderFolderRootList(app.session.isConnected, rootRows.length)}
+  {#if !shouldRenderFolderRootList(app.session.isConnected, rootRows.length + localCopyRows.length)}
     <p class="empty" data-testid="folder-root-empty-notice">{rootEmptyNotice}</p>
   {:else}
     <Breadcrumbs
@@ -376,6 +389,25 @@
           {/each}
         {/if}
       </ul>
+      {#if localCopyRows.length}
+        <button type="button" class="ghost" data-testid="local-copies-toggle"
+          aria-expanded={showLocalCopies} onclick={() => { showLocalCopies = !showLocalCopies; }}>
+          Local copies ({localCopyRows.length}) · {showLocalCopies ? "Hide" : "Show"}
+        </button>
+        {#if showLocalCopies}
+          <p class="hint">Not shared by the connected peer. Local files and pending changes are preserved; automatic sync is unavailable.</p>
+          <ul class="list" data-testid="local-copies-list">
+            {#each localCopyRows as item (item.folderId)}
+              <FileSystemListItem {item}
+                isOpeningCachedFile={app.favorites.isOpeningCachedFile}
+                isRemovingCachedFile={app.favorites.isRemovingCachedFile}
+                isClearingCache={app.favorites.isClearingCache}
+                {onOpenFolderRoot} {onOpenFolderSettings}
+                onOpenCachedDirectory={onOpenCachedDirectory} />
+            {/each}
+          </ul>
+        {/if}
+      {/if}
     {:else}
       <div class="directory-progress-slot" aria-live="polite">
         {#if showDirectoryUpdating}

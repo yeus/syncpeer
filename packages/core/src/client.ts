@@ -260,8 +260,12 @@ export interface SyncpeerSessionHandle {
   /** Identity verified from the peer certificate during the TLS handshake. */
   remoteDeviceId: string;
   remoteFs: RemoteFs;
+  /** True only once an authenticated primary BEP ClusterConfig was received. */
+  authoritativeFolderList?: boolean;
   /** Hydrate newly loaded local folder secrets without replacing an active TLS session. */
   updateFolderPasswords?: (passwords: Record<string, string>) => Promise<void>;
+  /** Check a candidate against the authenticated peer token without touching a live folder index. */
+  verifyFolderPassword?: (folderId: string, password: string) => Promise<void>;
   connectedVia: string;
   transportKind: "direct-tcp" | "direct-quic" | "relay";
   connectionScope?: ConnectionScope;
@@ -1153,6 +1157,27 @@ class BepSession {
     return task;
   }
 
+  async verifyFolderPassword(folderId: string, password: string): Promise<void> {
+    if (this.closed) throw new Error("Peer disconnected before folder-password verification.");
+    const folder = this.folders.get(folderId);
+    if (!folder || !folder.encrypted || this.sharedFolders.has(folderId)) {
+      throw new Error("Connected peer does not offer this encrypted folder.");
+    }
+    const token = this.announcedTokens.get(folderId);
+    if (!token?.length) {
+      throw new Error("Peer has not supplied an encryption verification token for this folder.");
+    }
+    const candidate = await deriveUntrustedFolderCrypto(folderId, password, this.kdf);
+    try {
+      if (!await verifyUntrustedPasswordToken(candidate, token)) {
+        throw new Error("Encryption password does not match this folder.");
+      }
+    } finally {
+      candidate.folderKey.fill(0);
+      candidate.passwordToken.fill(0);
+    }
+  }
+
   async updateFolderPasswords(passwords: Record<string, string>): Promise<void> {
     const requested = { ...passwords };
     const task = this.passwordUpdates.then(() => this.applyFolderPasswords(requested));
@@ -1826,6 +1851,19 @@ class BepSession {
       const folderId = String(folder.id ?? "");
       if (this.sharedFolders.has(folderId)) await this.handleClusterFolder(folder);
       else await this.withFolderMutation(folderId, () => this.handleClusterFolder(folder));
+    }
+    // A *primary* ClusterConfig is the authenticated peer's current complete
+    // folder set. Secondary configs may be partial; never prune from those.
+    // Do not touch locally owned shared folders or their bytes.
+    const offered = new Set((cfg.folders ?? []).map(folder => String(folder.id ?? "")));
+    for (const folderId of this.folders.keys()) {
+      if (offered.has(folderId) || this.sharedFolders.has(folderId)) continue;
+      this.folders.delete(folderId);
+      this.lockedEncryptedIndexes.delete(folderId);
+      this.announcedTokens.delete(folderId);
+      this.pendingIndexByFolder.delete(folderId);
+      this.activeFolderIds.delete(folderId);
+      this.log("cluster.folder.withdrawn", { folderId });
     }
   }
 
@@ -2970,7 +3008,9 @@ function bepSessionHandle(
       clientName: String(hello.client_name ?? "unknown"),
       clientVersion: String(hello.client_version ?? "unknown"),
     }),
+    authoritativeFolderList: true, // openBepSessionOnSocket waits for the primary ClusterConfig.
     updateFolderPasswords: passwords => session.updateFolderPasswords(passwords),
+    verifyFolderPassword: (folderId, password) => session.verifyFolderPassword(folderId, password),
     connectedVia,
     transportKind,
     connectionScope,

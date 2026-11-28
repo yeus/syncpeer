@@ -285,11 +285,12 @@ const main = async (): Promise<void> => {
   const playbackOnly = process.env.SYNCPEER_ANDROID_PEER_PLAYBACK_ONLY === "1";
   const keepassOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_ONLY === "1";
   const keepassInterruptOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_INTERRUPT_ONLY === "1";
+  const passwordStabilityOnly = process.env.SYNCPEER_ANDROID_PEER_PASSWORD_STABILITY_ONLY === "1";
   const connectionOnly = ["CONNECTION_ONLY", "STARTUP_ONLY", "LATENCY_ONLY"]
     .some(flag => process.env["SYNCPEER_ANDROID_PEER_" + flag] === "1");
   const unlockOnly = process.env.SYNCPEER_ANDROID_PEER_UNLOCK_ONLY === "1";
   const requiresEditor = keepassOnly || keepassInterruptOnly || playbackOnly || unlockOnly ||
-    !(approvalOnly || switchApproval || connectionOnly);
+    !(approvalOnly || switchApproval || connectionOnly || passwordStabilityOnly);
   // Host-initiated connections could make acceptance pass without Android
   // dispatching the outbound pairing request.
   const outboundOnly = approvalOnly || switchApproval || discoveryMode !== "direct" ||
@@ -404,6 +405,11 @@ const main = async (): Promise<void> => {
       });
       console.log(keepassInterruptOnly ? "Android interrupted KDBX SAF write acceptance passed."
         : "KeePass2Android real-peer acceptance passed.");
+      return;
+    }
+    if (passwordStabilityOnly) {
+      await runPhase("--peer-password-stability", env);
+      console.log("Android real-peer wrong-password and connected-memory soak acceptance passed.");
       return;
     }
     if (switchApproval) {

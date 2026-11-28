@@ -76,6 +76,7 @@ class DocumentRuntimeService : Service() {
   @Volatile private var statusRevision = 0L
   private var lastDiagnosticSessionPhase: String? = null
   private var lastDiagnosticPeerPhase: String? = null
+  private var lastMemorySampleAtElapsedMs = 0L
   private val slowLoggedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
   @Volatile private var foregroundStarted = false
   // SAF descriptors belong to external applications, not the peer session.
@@ -737,6 +738,27 @@ class DocumentRuntimeService : Service() {
     .put("peerPhase", peerPhase ?: JSONObject.NULL)
     .put("peerError", peerError ?: JSONObject.NULL)
 
+  private fun sampleProcessMemoryIfDue() {
+    // Sample only occasionally: Debug.getMemoryInfo is expensive and service
+    // status may publish many times during a reconnect.
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastMemorySampleAtElapsedMs < 120_000L) return
+    lastMemorySampleAtElapsedMs = now
+    runCatching {
+      val info = android.os.Debug.MemoryInfo().also { android.os.Debug.getMemoryInfo(it) }
+      val java = Runtime.getRuntime()
+      val pssKb = info.totalPss
+      DiagnosticLogJournal.recordNative(applicationContext, "native.runtime.memory_sample",
+        if (pssKb >= 524_288) "warning" else "info",
+        JSONObject().put("processPssKb", pssKb)
+          .put("privateDirtyKb", info.totalPrivateDirty)
+          .put("javaHeapUsedBytes", java.totalMemory() - java.freeMemory())
+          .put("nativeHeapAllocatedBytes", android.os.Debug.getNativeHeapAllocatedSize())
+          .put("sessionPhase", sessionPhase).put("uiVisible", uiIsVisible)
+          .put("documentLeaseCount", documentLeases.size.coerceIn(0, 10_000)))
+    }
+  }
+
   @Synchronized
   private fun publishSessionStatus() {
     if (lastDiagnosticSessionPhase != sessionPhase) {
@@ -751,6 +773,8 @@ class DocumentRuntimeService : Service() {
           "native.peer.phase." + phase.replace(Regex("[^A-Za-z0-9_-]"), "_"))
       }
     }
+    if (sessionPhase in setOf("connected", "starting", "reconnecting", "waiting"))
+      sampleProcessMemoryIfDue()
     statusRevision += 1
     SessionStatusBus.publish(SessionStatusSnapshot(
       revision = statusRevision,

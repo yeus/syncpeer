@@ -31,6 +31,7 @@
     formatBytes,
     formatModified,
     rootFolderEntries,
+    withdrawnLocalFolderEntries,
   } from "./app/actions.ts";
   import { createNavigableAppActions } from "./app/navigation.ts";
   import { createDiagnosticsActions } from "./app/diagnosticsActions.ts";
@@ -506,6 +507,11 @@
     run: ({ folders, passwords }: FolderSyncRequest) => syncDocumentFolders(folders, passwords),
     onSuccess: folders => {
       app.localFolders = localDocumentFolders(folders);
+      // Registrations alone do not prove a removed share has local contents.
+      // Retain local data and update its visibility from the actual cache inventory.
+      void client.listCachedFiles().then(files => {
+        app.favorites.localCopyFolderIds = new Set(files.map(file => file.folderId));
+      }).catch(() => { /* Keep previous inventory when the service is unavailable. */ });
       privateStorageRecoveryMessage = null;
     },
     onError: (error, input) => {
@@ -545,6 +551,7 @@
   let currentFavoriteKeys = $derived(favoriteKeys(app));
   let currentBreadcrumbs = $derived(visibleBreadcrumbs(app));
   let currentRootFolders = $derived(rootFolderEntries(app));
+  let currentLocalCopyFolders = $derived(withdrawnLocalFolderEntries(app));
   let currentConnectionModeLabel = $derived(connectionModeLabel(app));
   let currentConnectTargetLabel = $derived(connectTargetLabel(app));
   let currentDirectoryEntries = $derived(paginatedDirectoryEntries(app));
@@ -1263,6 +1270,7 @@
           {app}
           breadcrumbs={currentBreadcrumbs}
           rootFolders={currentRootFolders}
+          localCopyFolders={currentLocalCopyFolders}
           favoriteKeys={currentFavoriteKeys}
           onGoToRootView={actions.goToRootView}
           onGoToBreadcrumb={actions.goToBreadcrumb}
@@ -1427,7 +1435,7 @@
   <NewFolderPage onBack={actions.closeNewFolder} onOpenGeneralSettings={actions.openGeneralSettings}
     command={documentCommand} onCreate={async label => {
       const id = crypto.randomUUID();
-      await connectDocumentFolder({ id, label });
+      await connectDocumentFolder({ id, label, createdLocally: true });
       app.favorites.items = await client.upsertFavorite({ key: `folder:${id}:`, folderId: id,
         path: "", name: label, kind: "folder" });
       app.localFolders = localDocumentFolders(await syncDocumentFolders([], {}));

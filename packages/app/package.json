@@ -1,6 +1,6 @@
 {
   "name": "@syncpeer/app",
-  "version": "0.7.0-alpha.1",
+  "version": "0.7.0-alpha.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@scure/bip39": "^2.4.0",
-    "@syncpeer/core": "0.7.0-alpha.1",
+    "@syncpeer/core": "0.7.0-alpha.2",
     "@tauri-apps/api": "^2.10.1",
     "@tauri-apps/plugin-notification": "^2.3.3",
     "@tauri-apps/plugin-os": "^2.3.2",

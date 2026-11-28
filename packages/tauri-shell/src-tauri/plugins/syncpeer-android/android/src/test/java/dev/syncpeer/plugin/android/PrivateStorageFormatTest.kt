@@ -50,15 +50,15 @@ class PrivateStorageFormatTest {
     val root = Files.createTempDirectory("syncpeer-v1-storage").toFile()
     try {
       val marker = root.resolve(PRIVATE_STORAGE_FORMAT_FILE)
-      val original = """{"owner":"syncpeer","version":1}"""
+      val original = """{"owner":"syncpeer","version":2}"""
       marker.writeText(original)
       val saved = root.resolve("keep-my-config")
       saved.writeText("unchanged")
       try {
         preparePrivateStorageRoot(root)
-        fail("Format v1 must not be opened as format v2")
+        fail("Format v2 must not be opened as format v3")
       } catch (error: IllegalStateException) {
-        assertTrue(error.message.orEmpty().contains("stored storage format v1 is incompatible with required v2"))
+        assertTrue(error.message.orEmpty().contains("stored storage format v2 is incompatible with required v3"))
       }
       assertEquals(original, marker.readText())
       assertEquals("unchanged", saved.readText())
@@ -167,6 +167,11 @@ class DocumentFailureMessagesTest {
       documentStorageFailureCategory(javax.crypto.AEADBadTagException("secret /data/private/profile")))
     assertEquals("other",
       documentStorageFailureCategory(IllegalStateException("Private /data/user/0/secret document")))
+    assertEquals("vault-locked",
+      documentStorageFailureCategory(IllegalStateException("Document vault is locked.")))
+    assertEquals("runtime-timeout",
+      documentStorageFailureCategory(java.util.concurrent.ExecutionException(
+        java.util.concurrent.TimeoutException("sensitive context"))))
   }
 
   @Test fun preservesOnlySafeDocumentCommandFailures() {
@@ -174,5 +179,10 @@ class DocumentFailureMessagesTest {
       documentCommandFailureMessage(java.io.FileNotFoundException(DOCUMENT_RUNTIME_RESTARTING_MESSAGE)))
     assertEquals("Document operation failed. Check the vault and Android System WebView.",
       documentCommandFailureMessage(java.io.IOException("Could not open /data/user/0/secret")))
+    assertEquals("Unlock Syncpeer's protected local storage before saving folder passwords.",
+      documentCommandFailureMessage(IllegalStateException("Document vault is locked.")))
+    assertEquals("Syncpeer's document service timed out. The current peer connection was not changed.",
+      documentCommandFailureMessage(java.util.concurrent.ExecutionException(
+        java.util.concurrent.TimeoutException("/private/credential"))))
   }
 }

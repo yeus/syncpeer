@@ -1,6 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { encryptUntrustedFilename } from "../core/model/untrusted.js";
-import type { BepVersionVector } from "../core/protocol/bep.js";
+import type { BepFileInfo, BepVersionVector } from "../core/protocol/bep.js";
 import { compareConcurrentVersionCounters } from "../core/protocol/versionVector.js";
 import { equalHash, validateBlockPlan, type RangeDigest } from "../transfer/blockReuse.js";
 import { sameDownloadMetadata, type FileDownloadMetadata } from "../transfer/stream.js";
@@ -389,7 +389,37 @@ class DocumentDraft {
         }
       }
 
-      const result = await this.options.replica.edit!({
+      // Rehydrating identical authenticated bytes must restore availability,
+      // not invent a new causal file version merely because its cache was cleared.
+      const withdrawn = this.head.download && this.options.replica.rehydrateCachedFile
+        ? (await this.options.replica.publishedFiles?.() ?? await this.options.replica.scan())
+          .find(file => file.name === target && file.invalid && !file.deleted) : undefined;
+      const oldModifiedMs = Number(withdrawn?.modified_s ?? 0) * 1000 +
+        Number(withdrawn?.modified_ns ?? 0) / 1e6;
+      let result: BepFileInfo | undefined;
+      if (withdrawn && version && compareConcurrentVersionCounters(withdrawn.version ?? {}, version) === 0 &&
+          Number(withdrawn.size ?? -1) === this.head.size &&
+          oldModifiedMs === this.head.download!.modifiedMs) {
+        let identical = true;
+        for (const block of withdrawn.blocks ?? []) {
+          const hasher = sha256.create();
+          for (let offset = 0; offset < block.size; offset += 131072) {
+            const bytes = await readPublicationRange(Number(block.offset) + offset,
+              Math.min(131072, block.size - offset));
+            try { hasher.update(bytes); } finally { bytes.fill(0); }
+          }
+          if (!equalHash(hasher.digest(), block.hash)) { identical = false; break; }
+        }
+        if (identical && (withdrawn.blocks?.length || this.head.size === 0)) {
+          const restored = await this.options.replica.rehydrateCachedFile!(this.options.folderId,
+            { ...withdrawn, invalid: false }, (_path, offset, size) => publicationReadRange(offset, size));
+          if (!restored) throw new Error("Withdrawn cached replica could not be restored.");
+          result = (await this.options.replica.publishedFiles?.() ?? await this.options.replica.scan())
+            .find(file => file.name === target && !file.invalid && !file.deleted);
+          if (!result) throw new Error("Restored cached file is unavailable.");
+        }
+      }
+      result ??= await this.options.replica.edit!({
         method: "write",
         folderId: this.options.folderId,
         path: target,

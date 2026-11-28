@@ -51,6 +51,7 @@
     isFavorite: boolean;
     ignoreReason?: string;
     isCached: boolean;
+    isStale?: boolean;
     thumbnailPath?: string | null;
     downloadLabel: string;
     isDownloadingActive: boolean;
@@ -86,6 +87,7 @@
     sizeText: string;
     cachedAtText: string;
     thumbnailPath?: string | null;
+    isStale?: boolean;
   }
 
   export type FileSystemItem =
@@ -176,23 +178,17 @@
         onOpenDirectory(value.folderId, value.path);
         return;
       }
-      if (value.isCached) {
-        onOpenCachedFile(value.folderId, value.path);
-        return;
-      }
-      if (!value.invalid) {
-        onOpenOrDownloadFile(value.folderId, value.path, value.name);
-      }
+      if (!value.invalid) onOpenOrDownloadFile(value.folderId, value.path, value.name);
       return;
     }
     if (value.kind === "favorite") {
       if (value.favoriteKind === "file") {
-        if (value.isCached) {
-          onOpenCachedFile(value.folderId, value.path);
-          return;
-        }
         if (value.connected) {
           onOpenOrDownloadFile(value.folderId, value.path, value.name);
+          return;
+        }
+        if (value.isCached) {
+          onOpenCachedFile(value.folderId, value.path);
           return;
         }
         onOpenFavorite({
@@ -373,6 +369,9 @@
         {/if}
       </span>
       <div class="item-title">{rowTitle(item)}</div>
+      {#if (item.kind === "folder-entry" || item.kind === "cached-file") && item.isStale}
+        <StatusChip tone="offline" small>Stale</StatusChip>
+      {/if}
 
       {#if item.kind === "root-folder" && item.encrypted}
         <StatusChip tone={item.locked ? "offline" : "online"} small>{item.lockLabel}</StatusChip>
@@ -473,6 +472,9 @@
       {/if}
     </span>
     <div class="item-title">{rowTitle(item)}</div>
+    {#if (item.kind === "folder-entry" || item.kind === "cached-file") && item.isStale}
+      <StatusChip tone="offline" small>Stale</StatusChip>
+    {/if}
 
     {#if item.kind === "root-folder" && item.encrypted}
       <StatusChip tone={item.locked ? "offline" : "online"} small>{item.lockLabel}</StatusChip>
@@ -689,6 +691,12 @@
         <Star size={16} class="favorite-star-on" fill="currentColor" />
       </button>
     {:else if item.kind === "cached-file"}
+      {#if item.isStale}
+        <button class="row-action" onclick={() => onOpenOrDownloadFile(item.folderId, item.path, item.name)}
+          aria-label="Update stale download" title="Download current version">
+          <Download size={16} />
+        </button>
+      {/if}
       <button
         class="row-action"
         onclick={() => onRemoveCachedFile(item.folderId, item.path)}

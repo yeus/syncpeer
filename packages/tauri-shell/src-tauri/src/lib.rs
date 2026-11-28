@@ -1072,7 +1072,7 @@ fn verify_hostname_against_cert(cert_der: &[u8], host: &str) -> Result<(), Strin
 const APP_STORAGE_FORMAT_FILE: &str = ".syncpeer-storage-format.json";
 // Bump whenever the persisted app-private storage schema, identity binding,
 // encryption layout or on-disk semantics change. No pre-1.0 migrations.
-const APP_STORAGE_FORMAT_VERSION: u64 = 2;
+const APP_STORAGE_FORMAT_VERSION: u64 = 3;
 const PRIVATE_STORAGE_UNRECOGNIZED: &str = "SYNCPEER_PRIVATE_STORAGE_UNRECOGNIZED";
 // A fixed, non-sensitive Android JS sandbox failure category. Do not
 // re-expose arbitrary document exception text from the isolated runtime.
@@ -5808,13 +5808,13 @@ mod tests {
     fn private_storage_rejects_incompatible_version_without_modification() {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join(APP_STORAGE_FORMAT_FILE);
-        let old = r#"{"owner":"syncpeer","version":1}"#;
+        let old = r#"{"owner":"syncpeer","version":2}"#;
         fs::write(&marker, old).unwrap();
         let saved = root.path().join("my-identity");
         fs::write(&saved, b"unchanged").unwrap();
         let error = prepare_app_data_root(root.path()).unwrap_err();
         assert!(error.starts_with(PRIVATE_STORAGE_UNRECOGNIZED));
-        assert!(error.contains("stored storage format v1 is incompatible with required v2"));
+        assert!(error.contains("stored storage format v2 is incompatible with required v3"));
         assert_eq!(fs::read_to_string(marker).unwrap(), old);
         assert_eq!(fs::read(saved).unwrap(), b"unchanged");
     }

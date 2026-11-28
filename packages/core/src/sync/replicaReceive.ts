@@ -1,7 +1,8 @@
 import type { BepFileInfo } from "../core/protocol/bep.js";
 import { RemoteFs } from "../core/model/remoteFs.js";
 import type { FileDownloadSink } from "../transfer/stream.js";
-import { planReplicaMerge } from "./replicaMerge.js";
+import { planReplicaMerge, replicaContentSignature } from "./replicaMerge.js";
+import { compareVersionVectors } from "./folderSync.js";
 import type { ReplicaBlockReader, ReplicaIndex, ReplicaSource } from "./replicaIndex.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
 
@@ -38,6 +39,7 @@ export async function receiveReplicaFiles(
   request: ReplicaBlockReader,
   hash: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>,
   coalesceReadRanges = false,
+  restoreEvicted = false,
 ): Promise<boolean> {
   const index: ReplicaIndex = { ...previous, files: Object.assign(Object.create(null), previous.files) };
   let changed = false;
@@ -45,16 +47,16 @@ export async function receiveReplicaFiles(
     const old = index.files[info.name];
     const checkLocal = async () => {
       const entry = (await storage.listEntries()).find(entry => entry.path === info.name);
-      if (entry?.revision !== (old?.info.deleted ? undefined : old?.revision)) throw new Error("Local replica changed during receive.");
+      if (entry?.revision !== (old?.cacheEvicted || old?.info.deleted ? undefined : old?.revision)) throw new Error("Local replica changed during receive.");
     };
     await checkLocal();
     if (info.deleted) {
       index.pending = info;
       await storage.saveIndex(index);
       if (old && !old.info.deleted) {
-        if (old.info.type !== 1) await storage.archive(info.name);
+        if (old.info.type !== 1 && !old.cacheEvicted) await storage.archive(info.name);
         await checkLocal();
-        await storage.remove(info.name, old.info.type === 1);
+        if (!old.cacheEvicted) await storage.remove(info.name, old.info.type === 1);
       }
     } else if (info.type === 1) {
       index.pending = info;
@@ -72,7 +74,7 @@ export async function receiveReplicaFiles(
       try {
         await view.readFileToSink(folderId, info.name, { ...sink, commit: async () => {
           await checkLocal();
-          if (old && !old.info.deleted) await storage.archive(info.name);
+          if (old && !old.info.deleted && !old.cacheEvicted) await storage.archive(info.name);
           await checkLocal();
           index.pending = info;
           await storage.saveIndex(index);
@@ -93,8 +95,31 @@ export async function receiveReplicaFiles(
     return a.deleted ? b.name.length - a.name.length : a.name.length - b.name.length;
   });
   for (const remote of files) {
-    const local = index.files[remote.name]?.info;
+    // A peer may withdraw cached bytes and advertise the same version as
+    // invalid/unavailable. This is not a deletion or a merge candidate.
+    if (remote.invalid && !remote.deleted) continue;
+    const record = index.files[remote.name];
+    const local = record?.info;
     const plan = planReplicaMerge(local, remote);
+    if (restoreEvicted && plan.action === "keep" && record?.cacheEvicted && !remote.deleted &&
+      compareVersionVectors(local?.version, remote.version) === "equal" &&
+      replicaContentSignature(local!) === replicaContentSignature(remote)) {
+      // Fetch matching bytes from an authenticated peer without advancing the
+      // file version: withdrawal was not a deletion or content change.
+      await install(remote, remote, "remote");
+      continue;
+    }
+    if (!restoreEvicted && record?.cacheEvicted && !remote.deleted) {
+      // A remote index refresh must never cause a discarded manual download
+      // to be fetched again. Track an accepted newer version as unavailable.
+      if (plan.action === "receive" && plan.source === "remote") {
+        index.files[remote.name] = { ...record, revision: "deleted", cacheEvicted: true,
+          info: { ...remote, sequence: ++index.sequence } };
+        await storage.saveIndex(index);
+        changed = true;
+      }
+      continue;
+    }
     if (plan.action === "keep") continue;
     if (plan.conflict) {
       if (plan.conflict.type === 1) throw new Error("Directory conflict requires resolution.");

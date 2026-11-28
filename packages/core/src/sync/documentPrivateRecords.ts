@@ -5,6 +5,7 @@ import { assertReplicaPath } from "./replicaPaths.js";
 
 const CATALOG_NAME = ".syncpeer-directory-catalog";
 const ACCESS_NAME = ".syncpeer-cache-access";
+const STALE_NAME = ".syncpeer-stale-downloads";
 const safeText = (value: unknown, label: string, maximum = 4096) => {
   if (typeof value !== "string" || value.length > maximum || value.includes("\0")) {
     throw new Error(`Invalid ${label}.`);
@@ -117,3 +118,18 @@ export const loadCacheAccess = async (bytes: ReplicaByteStorage, key: Uint8Array
 export const saveCacheAccess = (bytes: ReplicaByteStorage, key: Uint8Array,
   randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>, value: Record<string, number>) =>
   writeJson(bytes, key, randomBytes, ACCESS_NAME, value);
+
+/** Cached bytes remain on disk for block reuse; this encrypted index controls visibility. */
+export const loadStaleDownloads = async (bytes: ReplicaByteStorage, key: Uint8Array) => {
+  const value = await readJson<Record<string, true>>(bytes, key, STALE_NAME, {});
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length > 100_000 ||
+    Object.entries(value).some(([path, stale]) => !path || path.length > 4096 || stale !== true)) {
+    throw new Error("Invalid stale download index.");
+  }
+  for (const path of Object.keys(value)) assertReplicaPath(path);
+  return value;
+};
+
+export const saveStaleDownloads = (bytes: ReplicaByteStorage, key: Uint8Array,
+  randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>, value: Record<string, true>) =>
+  writeJson(bytes, key, randomBytes, STALE_NAME, value);

@@ -383,6 +383,7 @@ export const createInitialState = (persisted = loadPersistedState()) => {
       pausedFolderIds: new Set<string>(),
       downloadedFiles: [] as CachedFileRecord[],
       cachedFileKeys: new Set<string>(),
+      staleFileKeys: new Set<string>(),
       showDownloadedFiles: false,
       isLoadingDownloadedFiles: false,
       isDownloading: false,

@@ -120,6 +120,7 @@
         sizeText: formatBytes(file.sizeBytes),
         cachedAtText: formatModified(file.cachedAtMs),
         thumbnailPath: file.localPath ?? null,
+        isStale: file.stale === true,
       }),
     ),
   );
@@ -132,7 +133,7 @@
       onclick={onOpenDownloadedFilesPanel}
       disabled={app.favorites.isLoadingDownloadedFiles}
     >
-      {app.favorites.isLoadingDownloadedFiles ? "Loading Downloads..." : "Show Downloaded Files"}
+      {app.favorites.isLoadingDownloadedFiles ? "Loading cached downloads..." : app.favorites.showDownloadedFiles ? "Hide cached downloads" : "Show cached downloads"}
     </button>
   </div>
   {#if !app.session.isConnected}
@@ -169,13 +170,13 @@
 
   {#if app.favorites.showDownloadedFiles}
     <div class="heading-row">
-      <h3 class="heading">Downloaded Files</h3>
+      <h3 class="heading">Cached downloads</h3>
       <button
         class="ghost"
         onclick={onClearAllCache}
         disabled={app.favorites.isClearingCache || app.favorites.isRemovingCachedFile}
       >
-        {app.favorites.isClearingCache ? "Clearing..." : "Clear All"}
+        {app.favorites.isClearingCache ? "Clearing..." : "Clear downloaded cache"}
       </button>
     </div>
     <ul class="list">
@@ -190,6 +191,7 @@
             isClearingCache={app.favorites.isClearingCache}
             onOpenCachedFile={onOpenCachedFile}
             onOpenCachedFileDirectory={onOpenCachedFileDirectory}
+            onOpenOrDownloadFile={onOpenOrDownloadFile}
             onRemoveCachedFile={onRemoveCachedFile}
           />
         {/each}

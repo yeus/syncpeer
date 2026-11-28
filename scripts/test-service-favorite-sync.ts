@@ -149,6 +149,61 @@ test("downloads a newly selected favorite and persists its baseline", async () =
   assert.equal((await favoriteState(documents))?.phase, "synced");
   await documents.close();
 });
+test("manual download becomes stale but retains blocks, hides from SAF, and permits single-use read-only preview", async () => {
+  const { documents, folderId } = await createFixture([]);
+  const original = encoder.encode("original database");
+  const current = encoder.encode("new database version");
+  const { remote, files } = fakeRemote(new Map([["keepass.kdbx", { bytes: original, modifiedMs: 10 }]]));
+  const id = encodeDocumentId(folderId, "keepass.kdbx");
+  try {
+    await cacheRemoteFile(documents, "keepass.kdbx", original, 10);
+    const existing = await documents.providerOpen(id, "r");
+    assert.equal((await documents.providerList(encodeDocumentId(folderId, ""))).length, 1);
+    files.set("keepass.kdbx", { bytes: current, modifiedMs: 11 });
+    await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 1000 });
+    assert.equal((await documents.cachedFiles()).find(file => file.path === "keepass.kdbx")?.stale, true);
+    assert.equal((await documents.cachedStatuses(folderId, ["keepass.kdbx"]))[0].stale, true);
+    assert.deepEqual(await documents.providerList(encodeDocumentId(folderId, "")), []);
+    await assert.rejects(documents.providerStat(id), /stale/);
+    await assert.rejects(documents.providerOpen(id, "r"), /stale/);
+    assert.deepEqual(await documents.read(existing, 0, original.length), original,
+      "An already open descriptor remains valid after a freshness change");
+    await documents.release(existing);
+    await documents.grantStalePreview(id);
+    const preview = await documents.providerOpen(id, "r");
+    assert.deepEqual(await documents.read(preview, 0, original.length), original);
+    await documents.release(preview);
+    await assert.rejects(documents.providerOpen(id, "r"), /stale/);
+    await documents.grantStalePreview(id);
+    await assert.rejects(documents.providerOpen(id, "rw"), /stale/);
+    const replacement = await documents.beginDownload(folderId, "keepass.kdbx", current.length, 11);
+    await documents.write(replacement, 0, current);
+    await documents.finishDownload(replacement);
+    assert.equal((await documents.cachedStatuses(folderId, ["keepass.kdbx"]))[0].available, true);
+    assert.equal((await documents.cachedFiles()).find(file => file.path === "keepass.kdbx")?.stale, false);
+    assert.equal((await documents.providerList(encodeDocumentId(folderId, ""))).length, 1);
+  } finally { await documents.close(); }
+});
+
+test("non-favorite unsynchronized local edits are neither hidden nor overwritten or cleared", async () => {
+  const { documents, folderId } = await createFixture([]);
+  const id = encodeDocumentId(folderId, "database.kdbx");
+  try {
+    await cacheRemoteFile(documents, "database.kdbx", encoder.encode("original"), 10);
+    const writer = await documents.open(id, "rwt");
+    await documents.write(writer, 0, encoder.encode("local-edits"));
+    await documents.release(writer);
+    await documents.updateCacheFreshness(folderId, [{ path: "database.kdbx", sizeBytes: 200, modifiedMs: 12 }]);
+    assert.equal((await documents.cachedFiles()).find(file => file.path === "database.kdbx")?.stale, false);
+    await assert.rejects(documents.beginDownload(folderId, "database.kdbx", 9, 13), /Local edits/);
+    assert.deepEqual(await documents.clearDisposableDownloads(), { removed: 0, preserved: 1 });
+    assert.equal((await documents.providerList(encodeDocumentId(folderId, ""))).length, 1);
+    const reader = await documents.providerOpen(id, "r");
+    assert.deepEqual(await documents.read(reader, 0, 11), encoder.encode("local-edits"));
+    await documents.release(reader);
+  } finally { await documents.close(); }
+});
+
 
 test("unchanged favorites reuse their verified version but changed files are hashed", async () => {
   const { documents, folderId } = await createFixture();

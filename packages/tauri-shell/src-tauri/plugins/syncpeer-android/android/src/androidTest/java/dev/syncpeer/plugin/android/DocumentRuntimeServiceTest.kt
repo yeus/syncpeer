@@ -121,6 +121,65 @@ class DocumentRuntimeServiceTest {
         }
       }
       resolver.openInputStream(downloadUri)!!.use { assertArrayEquals(byteArrayOf(1, 2, 3, 4), it.readBytes()) }
+      // A clean nonfavorite download may become stale without being deleted.
+      // The stable SAF URI must stop resolving for external applications, while
+      // encrypted bytes remain available for a one-shot read-only preview and
+      // later block-aware refresh.
+      val stalePath = "stale-" + System.nanoTime() + ".bin"
+      val staleId = folder + stalePath
+      val staleUri = DocumentsContract.buildDocumentUri(authority, staleId)
+      val staleDownload = (command("beginDownload", JSONObject()
+        .put("folderId", "fixture-folder").put("path", stalePath)
+        .put("size", 4).put("modifiedMs", 1000).put("encrypted", false)) as Number).toInt()
+      command("write", JSONObject().put("handle", staleDownload).put("offset", 0)
+        .put("bytes", JSONArray(listOf(4, 5, 6, 7))))
+      command("finishDownload", JSONObject().put("handle", staleDownload))
+      resolver.openInputStream(staleUri)!!.use {
+        assertArrayEquals(byteArrayOf(4, 5, 6, 7), it.readBytes())
+      }
+      command("updateCacheFreshness", JSONObject().put("folderId", "fixture-folder")
+        .put("observed", JSONArray().put(JSONObject().put("path", stalePath)
+          .put("sizeBytes", 4).put("modifiedMs", 2000))))
+      val staleStatus = (command("cachedStatuses", JSONObject().put("folderId", "fixture-folder")
+        .put("paths", JSONArray().put(stalePath))) as JSONArray).getJSONObject(0)
+      assertTrue("Invalidated download must be marked stale", staleStatus.getBoolean("stale"))
+      assertFalse("Stale bytes must not count as an available download", staleStatus.getBoolean("available"))
+      val retained = command("cachedFiles") as JSONArray
+      assertTrue("Stale ciphertext must remain available for later delta reuse",
+        (0 until retained.length()).any {
+          val record = retained.getJSONObject(it)
+          record.optString("path") == stalePath && record.optBoolean("stale")
+        })
+      val childrenUri = DocumentsContract.buildChildDocumentsUri(authority, folder)
+      resolver.query(childrenUri, null, null, null, null)!!.use { children ->
+        val idColumn = children.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        while (children.moveToNext()) {
+          assertNotEquals("Stale document must be absent from SAF directory listings",
+            staleId, children.getString(idColumn))
+        }
+      }
+      assertTrue("A previously granted stale URI must refuse external opens",
+        runCatching { resolver.openInputStream(staleUri)?.use { it.readBytes() } }.isFailure)
+      command("grantStalePreview", JSONObject().put("id", staleId))
+      resolver.openInputStream(staleUri)!!.use {
+        assertArrayEquals(byteArrayOf(4, 5, 6, 7), it.readBytes())
+      }
+      assertTrue("The stale preview must be one-shot",
+        runCatching { resolver.openInputStream(staleUri)?.use { it.readBytes() } }.isFailure)
+      val refreshed = (command("beginDownload", JSONObject()
+        .put("folderId", "fixture-folder").put("path", stalePath)
+        .put("size", 4).put("modifiedMs", 2000).put("encrypted", false)) as Number).toInt()
+      command("write", JSONObject().put("handle", refreshed).put("offset", 0)
+        .put("bytes", JSONArray(listOf(4, 5, 6, 8))))
+      command("finishDownload", JSONObject().put("handle", refreshed))
+      resolver.openInputStream(staleUri)!!.use {
+        assertArrayEquals(byteArrayOf(4, 5, 6, 8), it.readBytes())
+      }
+      val currentStatus = (command("cachedStatuses", JSONObject().put("folderId", "fixture-folder")
+        .put("paths", JSONArray().put(stalePath))) as JSONArray).getJSONObject(0)
+      assertTrue(currentStatus.getBoolean("available"))
+      assertFalse(currentStatus.getBoolean("stale"))
+      DocumentsContract.deleteDocument(resolver, staleUri)
       val renamedUri = DocumentsContract.renameDocument(resolver, downloadUri, "renamed.bin")!!
       resolver.openInputStream(renamedUri)!!.use { assertArrayEquals(byteArrayOf(1, 2, 3, 4), it.readBytes()) }
       DocumentsContract.deleteDocument(resolver, renamedUri)

@@ -537,16 +537,25 @@ test("directory catalogs stay encrypted and cache eviction preserves favorites a
   await assert.rejects(documents.discardCachedFile(edited.id), /local edits/);
   const favorite = (await documents.list(folder.id)).find(entry => entry.name === "favorite.txt")!;
   await assert.rejects(documents.discardCachedFile(favorite.id), /favorite selection/);
+  const beforeEviction = await documents.syncBaseline(evictable.id);
   await documents.release(reader);
+  assert.deepEqual((await documents.enforceCacheQuota({ folderId: "folder", path: "evictable.txt" })).evicted, [],
+    "The just-finished manual download stays available during its quota pass");
   const result = await documents.enforceCacheQuota();
   assert.deepEqual(result.evicted, ["folder:evictable.txt"]);
   assert.equal(await documents.syncBaseline(evictable.id), undefined);
+  await assert.rejects(documents.providerStat(evictable.id), /unavailable/);
+  assert.equal((await documents.list(folder.id)).some(entry => entry.name === "evictable.txt"), false);
   const download = await documents.beginDownload("folder", "evictable.txt", 3, 1);
   await documents.write(download, 0, Uint8Array.of(1, 2, 3));
   await documents.finishDownload(download);
+  assert.equal((await documents.syncBaseline(evictable.id))?.versionKey, beforeEviction?.versionKey,
+    "Re-downloading identical evicted bytes must preserve the original causal version");
+  assert.equal((await documents.providerStat(evictable.id)).name, "evictable.txt");
   assert.equal(await documents.discardCachedFile(evictable.id), true);
   assert.equal(await documents.syncBaseline(evictable.id), undefined);
   assert.deepEqual((await documents.cachedFiles()).map(file => file.path).sort(), ["edited.txt", "favorite.txt"]);
+  assert.deepEqual(await documents.clearDisposableDownloads(), { removed: 0, preserved: 2 });
   for (const root of roots.values()) for (const entry of root.files.values()) {
     assert.equal(Buffer.from(entry.bytes).includes(Buffer.from("remote-only.txt")), false);
   }
@@ -770,13 +779,7 @@ test("registered encrypted documents reopen with remembered credentials, and loc
   const picker = await documents.open(encodeDocumentId(decodeDocumentId(folder.id).folderId, downloaded.path), "rw");
   await documents.write(picker, 0, Uint8Array.of(9));
   await documents.release(picker);
-  const replacement = await documents.beginDownload("fixture-folder", downloaded.path, 4, 2000);
-  await documents.write(replacement, 0, Uint8Array.of(4, 3, 2, 1));
-  const concurrent = await documents.open(encodeDocumentId(decodeDocumentId(folder.id).folderId, downloaded.path), "rw");
-  await documents.write(concurrent, 0, Uint8Array.of(8));
-  await documents.release(concurrent);
-  await assert.rejects(documents.finishDownload(replacement), /changed|version|stale/i);
-  await documents.release(replacement, true);
+  await assert.rejects(documents.beginDownload("fixture-folder", downloaded.path, 4, 2000), /Local edits/);
   const partial = await documents.beginDownload("fixture-folder", "partial.txt", 4, 3000);
   await documents.write(partial, 0, Uint8Array.of(1));
   await documents.close();

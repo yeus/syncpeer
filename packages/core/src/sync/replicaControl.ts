@@ -85,11 +85,21 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
       if (changed) committed("received");
       return changed;
     })) as NonNullable<LocalFolderReplica["receive"]> } : {}),
+    ...(replica.rehydrateCachedFile ? { rehydrateCachedFile: ((...args) => run("syncing", async () => {
+      const restored = await replica.rehydrateCachedFile!(...args);
+      if (restored) committed("received");
+      return restored;
+    })) as NonNullable<LocalFolderReplica["rehydrateCachedFile"]> } : {}),
     ...(replica.edit ? { edit: ((...args) => run("syncing", async () => {
       const result = await replica.edit!(...args);
       committed("local");
       return result;
     })) as NonNullable<LocalFolderReplica["edit"]> } : {}),
+    ...(replica.evictCachedFile ? { evictCachedFile: ((...args) => run("syncing", async () => {
+      const evicted = await replica.evictCachedFile!(...args);
+      if (evicted) committed("local");
+      return evicted;
+    })) as NonNullable<LocalFolderReplica["evictCachedFile"]> } : {}),
     isPaused: () => paused || stopped,
     close: () => {
       if (closeTask) return closeTask;

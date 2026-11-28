@@ -32,6 +32,7 @@ const deserializeInfo = (value: unknown): BepFileInfo => {
 export function encodeReplicaIndex(index: ReplicaIndex): Uint8Array {
   const files = Object.fromEntries(Object.entries(index.files).map(([name, entry]) => [name, {
     revision: entry.revision, info: serializeInfo(entry.info),
+    ...(entry.cacheEvicted ? { cacheEvicted: true } : {}),
   }]));
   return new TextEncoder().encode(JSON.stringify({ format: 1, sequence: index.sequence, files,
     ...(index.pending ? { pending: serializeInfo(index.pending) } : {}),
@@ -44,11 +45,17 @@ export function decodeReplicaIndex(bytes: Uint8Array): ReplicaIndex {
     !stored.files || typeof stored.files !== "object" || Array.isArray(stored.files)) throw new Error("Invalid persisted replica index.");
   const files: ReplicaIndex["files"] = Object.create(null);
   for (const [name, raw] of Object.entries(stored.files)) {
-    const value = raw as { revision: unknown; info: unknown };
-    if (!value || typeof value.revision !== "string") throw new Error("Invalid persisted replica revision.");
+    const value = raw as { revision: unknown; info: unknown; cacheEvicted?: unknown };
+    if (!value || typeof value.revision !== "string" ||
+      (value.cacheEvicted !== undefined && value.cacheEvicted !== true)) {
+      throw new Error("Invalid persisted replica revision or cache state.");
+    }
     const info = deserializeInfo(value.info);
     if (info.name !== name) throw new Error("Replica index path mismatch.");
-    files[name] = { revision: value.revision, info };
+    if (value.cacheEvicted && (info.deleted || info.invalid || Number(info.type ?? 0) !== 0 ||
+      !info.version?.counters?.length)) throw new Error("Invalid locally evicted replica.");
+    files[name] = { revision: value.revision, info,
+      ...(value.cacheEvicted ? { cacheEvicted: true } : {}) };
   }
   return { format: 1, sequence: stored.sequence, files,
     ...(stored.pending !== undefined ? { pending: deserializeInfo(stored.pending) } : {}),

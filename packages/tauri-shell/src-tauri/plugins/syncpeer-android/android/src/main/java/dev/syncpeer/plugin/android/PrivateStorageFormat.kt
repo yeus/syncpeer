@@ -7,7 +7,7 @@ internal const val PRIVATE_STORAGE_UNRECOGNIZED = "SYNCPEER_PRIVATE_STORAGE_UNRE
 private const val privateStorageDirectory = "syncpeer"
 // Must match APP_STORAGE_FORMAT_VERSION in native Rust. Update both on any
 // incompatible persisted-storage schema, binding, key or layout change.
-internal const val privateStorageFormatVersion = 2
+internal const val privateStorageFormatVersion = 3
 // Parse only Syncpeer's canonical local marker; do not trust arbitrary paths or
 // embedded error text. The captured version is safe to show to the user.
 private val knownMarker = Regex(

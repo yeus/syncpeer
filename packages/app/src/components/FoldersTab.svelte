@@ -205,8 +205,10 @@
               : `excluded path “${favoriteState.rule}”`
             : undefined,
           isCached: app.favorites.cachedFileKeys.has(`${app.session.currentFolderId}:${entry.path}`),
+          isStale: app.favorites.staleFileKeys.has(`${app.session.currentFolderId}:${entry.path}`),
           thumbnailPath: downloadedLocalPaths.get(`${app.session.currentFolderId}:${entry.path}`) ?? null,
-          downloadLabel: downloadButtonLabel(app.session.currentFolderId, entry.path),
+          downloadLabel: app.favorites.staleFileKeys.has(`${app.session.currentFolderId}:${entry.path}`)
+            ? "Update" : downloadButtonLabel(app.session.currentFolderId, entry.path),
           isDownloadingActive: Boolean(activeDownload),
           downloadProgressText: activeDownload?.text ?? "",
           downloadProgressPercent: activeDownload?.progressPercent ?? 0,

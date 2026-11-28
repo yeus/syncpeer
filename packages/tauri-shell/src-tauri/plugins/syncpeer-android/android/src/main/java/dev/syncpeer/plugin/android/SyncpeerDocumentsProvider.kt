@@ -138,7 +138,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
     val cursor = MatrixCursor(documentColumns(projection))
     if (documentId == ROOT_DOCUMENT_ID) addRootDocument(cursor)
-    else addDocument(cursor, command(JSONObject().put("operation", "stat").put("id", documentId)) as JSONObject)
+    else addDocument(cursor, command(JSONObject().put("operation", "providerStat").put("id", documentId)) as JSONObject)
     return cursor
   }
 
@@ -148,7 +148,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
     sortOrder: String?,
   ): Cursor {
     val cursor = MatrixCursor(documentColumns(projection))
-    val values = command(JSONObject().put("operation", "list").put("id", parentDocumentId)) as JSONArray
+    val values = command(JSONObject().put("operation", "providerList").put("id", parentDocumentId)) as JSONArray
     for (index in 0 until values.length()) addDocument(cursor, values.getJSONObject(index))
     cursor.setNotificationUri(context!!.contentResolver, DocumentsContract.buildRootsUri("${context!!.packageName}.documents"))
     return cursor
@@ -163,9 +163,9 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
 
   override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
     if (documentId == ROOT_DOCUMENT_ID) return false
-    command(JSONObject().put("operation", "stat").put("id", documentId))
+    command(JSONObject().put("operation", "providerStat").put("id", documentId))
     if (parentDocumentId == ROOT_DOCUMENT_ID) return true
-    val parentInfo = command(JSONObject().put("operation", "stat").put("id", parentDocumentId)) as JSONObject
+    val parentInfo = command(JSONObject().put("operation", "providerStat").put("id", parentDocumentId)) as JSONObject
     if (!parentInfo.getBoolean("directory")) return false
     val (parentFolder, parentPath) = splitDocumentId(parentDocumentId)
     val (childFolder, childPath) = splitDocumentId(documentId)
@@ -177,7 +177,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
     // DocumentsUI needs the real provider hierarchy to launch directly into a
     // directory (and to restore a previously selected SAF document).
     val child = if (childDocumentId == ROOT_DOCUMENT_ID) childDocumentId else
-      (command(JSONObject().put("operation", "stat").put("id", childDocumentId)) as JSONObject).getString("id")
+      (command(JSONObject().put("operation", "providerStat").put("id", childDocumentId)) as JSONObject).getString("id")
     val ids = mutableListOf(ROOT_DOCUMENT_ID)
     if (child != ROOT_DOCUMENT_ID) {
       val (folderId, path) = splitDocumentId(child)
@@ -186,7 +186,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
       for (prefix in prefixes) {
         val id = "$folderId/$prefix"
         // Resolve each prefix through the core, preserving its canonical document ID.
-        val metadata = command(JSONObject().put("operation", "stat").put("id", id)) as JSONObject
+        val metadata = command(JSONObject().put("operation", "providerStat").put("id", id)) as JSONObject
         ids.add(metadata.getString("id"))
       }
     }
@@ -284,7 +284,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   ): ParcelFileDescriptor {
     signal?.throwIfCanceled()
     if (Build.VERSION.SDK_INT < 26) throw FileNotFoundException(summary())
-    val handle = (command(JSONObject().put("operation", "open").put("id", documentId).put("mode", mode)) as Number).toInt()
+    val handle = (command(JSONObject().put("operation", "providerOpen").put("id", documentId).put("mode", mode)) as Number).toInt()
     val lease = Any()
     val owner = runtime
     owner?.retainDocumentLease(lease)

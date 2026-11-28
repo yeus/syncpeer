@@ -21,7 +21,7 @@ type DocumentCacheOptions = {
     size: number; readRange: (offset: number, size: number) => Promise<Uint8Array>;
     verify: () => Promise<void>; close: () => Promise<void>;
   }>;
-  show: (id: string) => Promise<void>;
+  show: (id: string, previewStale?: boolean) => Promise<void>;
 };
 
 type CacheStatus = { vault?: { phase: string }; folders: FolderRegistration[] };
@@ -372,15 +372,16 @@ class DocumentCache {
       release();
       throw error;
     }
-    return this.releaseDownloadSink(destination, release);
+    return this.releaseDownloadSink(destination, release, { folderId: args.folderId, path: args.path });
   }
 
-  private releaseDownloadSink(destination: FileDownloadSink, release: () => void): FileDownloadSink {
+  private releaseDownloadSink(destination: FileDownloadSink, release: () => void,
+    preserve: { folderId: string; path: string }): FileDownloadSink {
     return { ...destination,
       commit: async () => {
         try {
           await destination.commit();
-          if (this.options.enabled()) await this.request({ operation: "enforceCacheQuota" });
+          if (this.options.enabled()) await this.request({ operation: "enforceCacheQuota", preserve });
         } finally {
           release();
         }
@@ -430,15 +431,15 @@ class DocumentCache {
       ?? legacyByKey.get(JSON.stringify([file.folderId, file.path])) }));
   }
 
-  private async show(folderId: string, path: string, parent: boolean) {
+  private async show(folderId: string, path: string, parent: boolean, previewStale = false) {
     const folder = await this.owner(folderId);
     if (!folder) {
       const method = parent ? this.options.legacy.openCachedFileDirectory : this.options.legacy.openCachedFile;
       if (!method) throw new Error("Opening cached documents is unavailable.");
-      await method(folderId, path);
+      await method(folderId, path, previewStale);
       return;
     }
-    await this.options.show(this.documentId(folder, parent ? path.split("/").slice(0, -1).join("/") : path));
+    await this.options.show(this.documentId(folder, parent ? path.split("/").slice(0, -1).join("/") : path), previewStale);
   }
 
   private adapterSharing(): Pick<SyncpeerPlatformAdapter,
@@ -556,7 +557,7 @@ class DocumentCache {
           await target.begin({ folderId, path, sizeBytes: bytes.length, encrypted: false });
           await target.write(0, bytes);
           await target.commit();
-          await this.request({ operation: "enforceCacheQuota" });
+          await this.request({ operation: "enforceCacheQuota", preserve: { folderId, path } });
         } catch (error) {
           await target.abort(error);
           throw error;
@@ -565,6 +566,15 @@ class DocumentCache {
         release();
       }
     });
+  }
+
+  private async refreshCachedFreshness(folderId: string, observed: Array<{
+    path: string; sizeBytes?: number; modifiedMs?: number; remoteFingerprint?: string; deleted?: boolean;
+  }>) {
+    if (!this.options.enabled() || !observed.length) return;
+    const folder = await this.owner(folderId);
+    if (!folder) return;
+    await this.request({ operation: "updateCacheFreshness", folderId, observed });
   }
 
   private async getCachedStatuses(folderId: string, paths: string[]) {
@@ -616,13 +626,15 @@ class DocumentCache {
 
   private async removeCachedFile(folderId: string, path: string) {
     const folder = await this.owner(folderId);
-    return folder ? this.request<boolean>({ operation: "discardCachedFile", id: this.documentId(folder, path) })
-      : await this.options.legacy.removeCachedFile?.(folderId, path) ?? false;
+    if (folder) return this.request<boolean>({ operation: "discardCachedFile", id: this.documentId(folder, path) });
+    return await this.options.legacy.removeCachedFile?.(folderId, path) ?? false;
   }
 
   private async clearCache() {
+    // Both backends may coexist during migration. Clear private encrypted
+    // downloads first, then remove any legacy plaintext cache entries.
     if ((await this.registrations()).some(folder => folder.downloads)) {
-      throw new Error("Encrypted documents may contain local edits. Remove individual downloads instead; preserved migration backups are not cleared automatically.");
+      await this.request({ operation: "clearDisposableDownloads" });
     }
     await this.options.legacy.clearCache?.();
   }
@@ -630,7 +642,7 @@ class DocumentCache {
   private adapterTransfer(): Pick<SyncpeerPlatformAdapter,
     "createFileDownloadSink" | "listCachedFiles" | "digestCachedFiles" | "cacheFile" |
     "getCachedStatuses" | "readBinaryFile" | "openCachedFile" | "openCachedFileDirectory" |
-    "openCachedDirectory" | "removeCachedFile" | "clearCache"> {
+    "openCachedDirectory" | "removeCachedFile" | "clearCache" | "refreshCachedFreshness"> {
     return {
       createFileDownloadSink: async args => this.createFileDownloadSink(args),
       listCachedFiles: () => this.listCachedFiles(),
@@ -638,8 +650,9 @@ class DocumentCache {
       cacheFile: (folderId, path, name, bytes, modifiedMs) =>
         this.cacheFile(folderId, path, name, bytes, modifiedMs),
       getCachedStatuses: (folderId, paths) => this.getCachedStatuses(folderId, paths),
+      refreshCachedFreshness: (folderId, observed) => this.refreshCachedFreshness(folderId, observed),
       readBinaryFile: path => this.readBinaryFile(path),
-      openCachedFile: (folderId, path) => this.show(folderId, path, false),
+      openCachedFile: (folderId, path, previewStale) => this.show(folderId, path, false, previewStale),
       openCachedFileDirectory: (folderId, path) => this.show(folderId, path, true),
       openCachedDirectory: (folderId, path) => this.openCachedDirectory(folderId, path),
       removeCachedFile: (folderId, path) => this.removeCachedFile(folderId, path),

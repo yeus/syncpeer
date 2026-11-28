@@ -27,8 +27,8 @@ import { classifyFavoritePath } from "../ui/favoriteSelection.js";
 import { defaultFolderSettings, type SyncpeerProfileSettings } from "./profileSettings.js";
 import { cacheQuotaBytes, planCacheEvictions } from "./profileSettings.js";
 import { planVersionRemovals } from "./folderSync.js";
-import { loadCacheAccess, loadDirectorySnapshot, saveCacheAccess,
-  saveDirectorySnapshot, type StoredDirectorySnapshot } from "./documentPrivateRecords.js";
+import { loadCacheAccess, loadDirectorySnapshot, loadStaleDownloads, saveCacheAccess,
+  saveDirectorySnapshot, saveStaleDownloads, type StoredDirectorySnapshot } from "./documentPrivateRecords.js";
 import { createPersonalSpaceSettingsJournal } from "./personalSpaceSettingsJournal.js";
 import { materializePersonalSpaceSettings } from "./personalSpaceSettings.js";
 import { resolvePersonalSpaceChanges } from "./personalSpaceChanges.js";
@@ -73,7 +73,8 @@ interface DocumentHandle {
   writer?: DocumentDraft;
   dirty: boolean;
   append?: boolean;
-  download?: { size: number; modifiedMs: number; ranges: Array<{ offset: number; end: number }> };
+  download?: { size: number; modifiedMs: number; remoteFingerprint?: string;
+    ranges: Array<{ offset: number; end: number }> };
 }
 
 interface DownloadMetadata {
@@ -97,6 +98,7 @@ interface DocumentRuntime {
   readonly storage: Map<string, NativeFs>;
   readonly folderKeys: Map<string, Uint8Array>;
   readonly handles: Map<number, DocumentHandle>;
+  readonly stalePreviewGrants: Map<string, number>;
   readonly recoveryIssues: Map<string, string[]>;
   settingsFolder?: { id: string; replica: LocalFolderReplica; close: () => Promise<void> };
   settingsRevision: number;
@@ -210,6 +212,7 @@ const runPublishedRead = <T>(runtime: DocumentRuntime, fn: () => Promise<T>, ope
 
 
 const revokeAccess = async (runtime: DocumentRuntime): Promise<void> => {
+  runtime.stalePreviewGrants.clear();
   const pending = [...runtime.handles.values()]; runtime.handles.clear();
   const results = await Promise.allSettled(pending.map(handle => handle.writer?.close()));
   const settingsResult = await Promise.allSettled([runtime.settingsFolder?.close()]);
@@ -677,6 +680,62 @@ const saveDirectorySnapshotAction = async (
   });
 };
 
+/** The stale index is metadata, never a deletion. Local edits override stale hiding. */
+const readStaleForFolder = async (runtime: DocumentRuntime, folder: FolderRegistration) =>
+  loadStaleDownloads(runtime.storage.get(folder.storageId)!, runtime.folderKeys.get(folder.storageId)!);
+
+const updateStaleForFolder = async (runtime: DocumentRuntime, folder: FolderRegistration,
+  change: (current: Record<string, true>) => Record<string, true>) => {
+  const current = await readStaleForFolder(runtime, folder), next = change(current);
+  if (JSON.stringify(current) === JSON.stringify(next)) return;
+  await saveStaleDownloads(runtime.storage.get(folder.storageId)!, runtime.folderKeys.get(folder.storageId)!,
+    runtime.options.randomBytes, next);
+  try { void Promise.resolve(runtime.options.onDocumentChange?.()).catch(() => undefined); }
+  catch { /* Provider notification is best effort. */ }
+};
+
+const isCleanCachedRecord = (file: CachedFileRecord) =>
+  !!file.syncBaseline && !file.syncBaseline.localDeletion && !file.localWriteOpen &&
+  !!file.syncBaseline.versionKey && file.localVersionKey === file.syncBaseline.versionKey;
+
+const updateCacheFreshnessAction = async (runtime: DocumentRuntime, folderId: string,
+  observed: readonly { path: string; sizeBytes?: number; modifiedMs?: number;
+    remoteFingerprint?: string; deleted?: boolean }[]) => {
+  const folder = runtime.registry?.getState().find(item => item.id === folderId && item.downloads);
+  if (!folder || runtime.vault.status().phase !== "unlocked") throw new Error("Downloads are unavailable.");
+  const files = new Map((await cachedFilesAction(runtime, folderId)).map(file => [file.path, file]));
+  const settings = (await effectiveProfileSettings(runtime)).folders[folderId] ?? defaultFolderSettings();
+  const changes = new Map<string, boolean>();
+  for (const remote of observed) {
+    assertReplicaPath(remote.path);
+    const local = files.get(remote.path);
+    if (!local) continue;
+    const selected = classifyFavoritePath({ folderId, path: remote.path, kind: "file" },
+      settings.favorites, settings.exclusions, settings.ignorePatterns);
+    if (selected.status === "favorite" || !isCleanCachedRecord(local)) {
+      changes.set(remote.path, false);
+      continue;
+    }
+    if (remote.deleted === true) changes.set(remote.path, true);
+    else if (Number.isSafeInteger(remote.sizeBytes) && Number.isSafeInteger(remote.modifiedMs)) {
+      changes.set(remote.path, remote.sizeBytes !== local.syncBaseline!.sizeBytes ||
+        remote.modifiedMs !== local.syncBaseline!.modifiedMs ||
+        (remote.remoteFingerprint?.startsWith("blocks:") === true &&
+          local.syncBaseline!.remoteFingerprint?.startsWith("blocks:") === true &&
+          remote.remoteFingerprint !== local.syncBaseline!.remoteFingerprint));
+    }
+  }
+  if (!changes.size) return;
+  await updateStaleForFolder(runtime, folder, current => {
+    const next = { ...current };
+    for (const [path, stale] of changes) {
+      if (stale) next[path] = true;
+      else delete next[path];
+    }
+    return next;
+  });
+};
+
 const cachedFilesAction = async (
   runtime: DocumentRuntime,
   folderId?: string,
@@ -685,17 +744,21 @@ const cachedFilesAction = async (
   const files: CachedFileRecord[] = [];
   for (const folder of runtime.registry!.getState().filter(folder =>
     !folder.browseOnly && (folderId ? folder.id === folderId : folder.downloads))) {
+    const stale = await readStaleForFolder(runtime, folder);
     for (const info of await runtime.registry!.getReplica(folder.id)!.scan()) {
       if (info.deleted || info.invalid || Number(info.type ?? 0) !== 0) continue;
       const modifiedMs = Number(info.modified_s ?? 0) * 1000 + Number(info.modified_ns ?? 0) / 1000000;
+      const baseline = await loadDocumentBaseline(runtime.storage.get(folder.storageId)!,
+        runtime.folderKeys.get(folder.storageId)!, info.name);
+      const localVersionKey = versionVectorKey(info.version ?? {});
+      const localWriteOpen = [...runtime.handles.values()].some(handle => handle.writer && !handle.download &&
+        handle.documentId === encodeDocumentId(folder.id, info.name));
       files.push({ key: cachedFileKey(folder.id, info.name), folderId: folder.id, path: info.name,
         name: info.name.split("/").at(-1)!, sizeBytes: Number(info.size ?? 0), modifiedMs, cachedAtMs: modifiedMs,
         localPath: "syncpeer-document:" + encodeDocumentId(folder.id, info.name),
-        localWriteOpen: [...runtime.handles.values()].some(handle => handle.writer && !handle.download &&
-          handle.documentId === encodeDocumentId(folder.id, info.name)),
-        localVersionKey: versionVectorKey(info.version ?? {}),
-        syncBaselineRequired: true,
-        syncBaseline: await loadDocumentBaseline(runtime.storage.get(folder.storageId)!, runtime.folderKeys.get(folder.storageId)!, info.name) });
+        localWriteOpen, localVersionKey, syncBaselineRequired: true, syncBaseline: baseline,
+        stale: stale[info.name] === true && !!baseline && !baseline.localDeletion &&
+          baseline.versionKey === localVersionKey && !localWriteOpen });
     }
   }
   return files;
@@ -727,15 +790,18 @@ const cachedStatusesAction = async (
   const folder = runtime.registry!.getState().find(folder => folder.id === folderId && folder.downloads);
   if (!folder) throw new Error("Downloads are not attached.");
   const replica = runtime.registry!.getReplica(folderId)!;
+  const stale = await readStaleForFolder(runtime, folder);
   const files = new Map((await (replica.publishedFiles?.() ?? replica.scan()))
     .filter(file => !file.deleted && !file.invalid).map(file => [file.name, file]));
-  return paths.map(path => {
+  return Promise.all(paths.map(async path => {
     if (path) { assertReplicaPath(path); if (isInternalReplicaPath(path)) throw new Error("Private document."); }
-    const file = files.get(path);
-    const available = !path || !!file;
-    return { path, available, localPath: available ? "syncpeer-document:" + encodeDocumentId(folder.id, path) : undefined,
+    const file = files.get(path), id = encodeDocumentId(folder.id, path);
+    const isStale = !!file && stale[path] === true && await isProviderStale(runtime, id);
+    const available = (!path || !!file) && !isStale;
+    return { path, available, stale: isStale,
+      localPath: file ? "syncpeer-document:" + id : undefined,
       cachedAtMs: file ? Number(file.modified_s ?? 0) * 1000 : undefined };
-  });
+  }));
 };
 
 const removeDocumentAction = async (runtime: DocumentRuntime, id: string) => {
@@ -844,6 +910,57 @@ const statById = async (runtime: DocumentRuntime, id: string) => {
   return root ? toEntry(root, "", 0, true) : documentStat(runtime, id);
 };
 
+/** Hidden stale bytes remain readable only through an explicit one-shot read-only preview. */
+const isProviderStale = async (runtime: DocumentRuntime, id: string) => {
+  if (id === "syncpeer-root") return false;
+  const { folder, path, replica } = resolveDocument(runtime, id);
+  if (!path || !(await readStaleForFolder(runtime, folder))[path]) return false;
+  const current = (await (replica.publishedFiles?.() ?? replica.scan()))
+    .find(info => info.name === path && !info.deleted && !info.invalid);
+  if (!current || Number(current.type ?? 0) !== 0) return false;
+  const baseline = await loadDocumentBaseline(runtime.storage.get(folder.storageId)!,
+    runtime.folderKeys.get(folder.storageId)!, path);
+  return !!baseline?.versionKey && !baseline.localDeletion &&
+    baseline.versionKey === versionVectorKey(current.version ?? {}) &&
+    ![...runtime.handles.values()].some(handle => handle.documentId === id && handle.writer && !handle.download);
+};
+
+const hasStalePreviewGrant = (runtime: DocumentRuntime, id: string) =>
+  (runtime.stalePreviewGrants.get(id) ?? 0) > Date.now();
+
+const grantStalePreviewAction = async (runtime: DocumentRuntime, id: string) => {
+  if (!await isProviderStale(runtime, id)) throw new Error("Only stale downloads can be previewed.");
+  runtime.stalePreviewGrants.set(id, Date.now() + 90_000);
+};
+
+const providerStatAction = async (runtime: DocumentRuntime, id: string) => {
+  if (await isProviderStale(runtime, id) && !hasStalePreviewGrant(runtime, id)) {
+    throw new Error("Document is stale. Update it in Syncpeer.");
+  }
+  return statById(runtime, id);
+};
+
+const providerListAction = async (runtime: DocumentRuntime, id: string) => {
+  const entries = await listEntriesAction(runtime, id);
+  if (id === "syncpeer-root") return entries;
+  const { folder } = resolveDocument(runtime, id);
+  const stale = await readStaleForFolder(runtime, folder);
+  const visible = await Promise.all(entries.map(async entry =>
+    !stale[decodeDocumentId(entry.id).path] || !await isProviderStale(runtime, entry.id)));
+  return entries.filter((_entry, index) => visible[index]);
+};
+
+const providerOpenAction = async (runtime: DocumentRuntime, id: string, mode: string) => {
+  if (await isProviderStale(runtime, id)) {
+    if (mode !== "r" || !hasStalePreviewGrant(runtime, id)) {
+      throw new Error("Document is stale. Update it in Syncpeer.");
+    }
+    runtime.stalePreviewGrants.delete(id);
+  }
+  return openHandleAction(runtime, id, mode);
+};
+
+
 const listEntriesAction = async (runtime: DocumentRuntime, id: string) => {
   if (id === "syncpeer-root") return (await runtime.configs.load()).map(folder => toEntry(folder, "", 0, true));
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
@@ -894,7 +1011,7 @@ const assertExpectedLocalHash = async (
   path: string,
   expectedLocalHash: string | null,
 ): Promise<void> => {
-  const current = (await replica.scan()).find(info => info.name === path && !info.deleted);
+  const current = (await replica.scan()).find(info => info.name === path && !info.deleted && !info.invalid);
   if (expectedLocalHash === null) {
     if (current) throw new Error("Local document changed before download began.");
     return;
@@ -928,7 +1045,7 @@ const openExistingReader = async (
   path: string,
   writer: DocumentDraft,
 ): Promise<ReplicaFileSource | undefined> => {
-  const old = (await replica.scan()).find(info => info.name === path && !info.deleted);
+  const old = (await replica.scan()).find(info => info.name === path && !info.deleted && !info.invalid);
   if (!old) return undefined;
   try { return await createReplicaFileSource(replica, path); }
   catch (error) { await writer.discard(); throw error; }
@@ -949,6 +1066,18 @@ const beginDownloadAction = async (
   if (!folder) throw new Error("Document folder is unavailable.");
   const documentId = encodeDocumentId(folder.id, path);
   const file = resolveDocument(runtime, documentId);
+  const existing = (await file.replica.scan()).find(info => info.name === path && !info.deleted);
+  if (existing && [...runtime.handles.values()].some(handle =>
+    handle.documentId === documentId && handle.writer)) {
+    throw new Error("Local document has an open writer. Close it before replacing the download.");
+  }
+  if (existing && !existing.invalid && expectedLocalHash === undefined) {
+    const baseline = await loadDocumentBaseline(file.bytes, runtime.folderKeys.get(folder.storageId)!, path);
+    if (!baseline?.versionKey || baseline.localDeletion ||
+        baseline.versionKey !== versionVectorKey(existing.version ?? {})) {
+      throw new Error("Local edits are not synchronized. Preserve them before downloading a replacement.");
+    }
+  }
   if (expectedLocalHash !== undefined) await assertExpectedLocalHash(file.replica, path, expectedLocalHash);
   await ensureDownloadParents(file.replica, folderId, path, modifiedMs);
   const writer = await openDocumentDownloadDraft(file.bytes, { folderId, path,
@@ -960,7 +1089,8 @@ const beginDownloadAction = async (
   const reader = await openExistingReader(file.replica, path, writer);
   const id = ++runtime.nextHandle;
   runtime.handles.set(id, { documentId, writer, reader, dirty: true,
-    download: { size, modifiedMs, ranges: writer.downloadRanges() } });
+    download: { size, modifiedMs, ranges: writer.downloadRanges(),
+      ...(metadata.contentId ? { remoteFingerprint: metadata.contentId } : {}) } });
   return id;
 };
 
@@ -992,7 +1122,11 @@ const finishDownloadAction = async (runtime: DocumentRuntime, id: number): Promi
   if (!published) throw new Error("Downloaded document was not published.");
   await saveDocumentBaseline(file.bytes, { path: file.path, folderKey: runtime.folderKeys.get(file.folder.storageId)!,
     randomBytes: runtime.options.randomBytes, baseline: { hash, sizeBytes: download.size, modifiedMs: download.modifiedMs,
-      versionKey: versionVectorKey(published.version ?? {}) } });
+      versionKey: versionVectorKey(published.version ?? {}),
+      ...(download.remoteFingerprint ? { remoteFingerprint: download.remoteFingerprint } : {}) } });
+  await updateStaleForFolder(runtime, file.folder, current => {
+    const next = { ...current }; delete next[file.path]; return next;
+  });
   await value.writer.close();
   runtime.handles.delete(id);
   // Service-owned downloads bypass dispatchDocumentCommand; notify SAF here.
@@ -1187,7 +1321,7 @@ const collectCacheCandidates = async (
     const selected = classifyFavoritePath({ folderId: folder.id, path: info.name, kind: "file" },
       folderSettings.favorites, folderSettings.exclusions, folderSettings.ignorePatterns);
     const sameSize = baseline !== undefined && baseline.sizeBytes === Number(info.size ?? 0);
-    const unchanged = sameSize && (baseline!.versionKey !== undefined
+    const unchanged = sameSize && !baseline!.localDeletion && (baseline!.versionKey !== undefined
       ? baseline!.versionKey === versionVectorKey(info.version ?? {})
       : await hashReplicaFile(replica, info.name) === baseline!.hash);
     candidates.push({ key: cachedFileKey(folder.id, info.name), folder, path: info.name,
@@ -1197,7 +1331,31 @@ const collectCacheCandidates = async (
         selected.status === "favorite" || !unchanged });
   }
 };
-const enforceCacheQuotaAction = async (runtime: DocumentRuntime) => {
+/** Withdraw authenticated disposable bytes; never send a causal delete. */
+const evictCacheCandidate = async (runtime: DocumentRuntime, candidate: CacheCandidate) => {
+  if (candidate.protected) throw new Error("Cached document is protected from eviction.");
+  const replica = runtime.registry!.getReplica(candidate.folder.id)!;
+  if (!replica.evictCachedFile) throw new Error("Local-only cache eviction is unavailable.");
+  const current = (await replica.scan()).find(info =>
+    info.name === candidate.path && !info.deleted && !info.invalid && Number(info.type ?? 0) === 0);
+  if (!current?.version?.counters?.length) throw new Error("Cached document changed before eviction.");
+  if ([...runtime.handles.values()].some(handle => handle.documentId === encodeDocumentId(candidate.folder.id, candidate.path))) {
+    throw new Error("Close the document before clearing its cache.");
+  }
+  const changed = await replica.evictCachedFile(candidate.path, current.version);
+  if (changed) {
+    await clearSyncBaselineAction(runtime, encodeDocumentId(candidate.folder.id, candidate.path));
+    await updateStaleForFolder(runtime, candidate.folder, value => {
+      const next = { ...value };
+      delete next[candidate.path];
+      return next;
+    });
+  }
+  return changed;
+};
+
+const enforceCacheQuotaAction = async (runtime: DocumentRuntime,
+  preserve?: { folderId: string; path: string }) => {
   if (runtime.vault.status().phase !== "unlocked" || !runtime.registry) {
     throw new Error("Document vault is locked.");
   }
@@ -1207,27 +1365,48 @@ const enforceCacheQuotaAction = async (runtime: DocumentRuntime) => {
   for (const folder of runtime.registry.getState().filter(value => value.downloads)) {
     await collectCacheCandidates(runtime, settings, folder, candidates);
   }
-  const evicted = planCacheEvictions(candidates, quotaBytes);
-  for (const key of evicted) {
+  const evicted: string[] = [];
+  if (preserve) assertReplicaPath(preserve.path);
+  const planned = planCacheEvictions(candidates.map(candidate =>
+    preserve?.folderId === candidate.folder.id && preserve.path === candidate.path
+      ? { ...candidate, protected: true } : candidate), quotaBytes);
+  for (const key of planned) {
     const candidate = candidates.find(value => value.key === key)!;
-    // Eviction is not a user deletion; selecting it again must download.
-    await clearSyncBaselineAction(runtime, encodeDocumentId(candidate.folder.id, candidate.path));
-    await removeReplicaPaths(runtime.registry.getReplica(candidate.folder.id)!, candidate.folder.id, [candidate.path]);
+    if (await evictCacheCandidate(runtime, candidate)) evicted.push(key);
   }
-  return { quotaBytes, cachedBytes: candidates.reduce((total, value) => total + value.sizeBytes, 0),
-    protectedBytes: candidates.filter(value => value.protected).reduce((total, value) => total + value.sizeBytes, 0), evicted };
+  const evictedBytes = candidates.filter(value => evicted.includes(value.key))
+    .reduce((total, value) => total + value.sizeBytes, 0);
+  return { quotaBytes,
+    cachedBytes: candidates.reduce((total, value) => total + value.sizeBytes, 0) - evictedBytes,
+    protectedBytes: candidates.filter(value => value.protected).reduce((total, value) => total + value.sizeBytes, 0),
+    evicted };
 };
-/** Discard an unmodified cache entry, never a favorite or unsynced edit. */
+
+const clearDisposableDownloadsAction = async (runtime: DocumentRuntime) => {
+  if (runtime.vault.status().phase !== "unlocked" || !runtime.registry) {
+    throw new Error("Document vault is locked.");
+  }
+  const settings = await effectiveProfileSettings(runtime), candidates: CacheCandidate[] = [];
+  for (const folder of runtime.registry.getState().filter(value => value.downloads)) {
+    await collectCacheCandidates(runtime, settings, folder, candidates);
+  }
+  let removed = 0;
+  for (const candidate of candidates) {
+    if (!candidate.protected && await evictCacheCandidate(runtime, candidate)) removed++;
+  }
+  return { removed, preserved: candidates.length - removed };
+};
+
+/** User-requested cache removal is not a synced file deletion. */
 const discardCachedFileAction = async (runtime: DocumentRuntime, id: string) => {
-  const file = resolveDocument(runtime, id);
-  const settings = await effectiveProfileSettings(runtime);
+  const { folder, path } = resolveDocument(runtime, id);
+  if (!path || !folder.downloads) throw new Error("Choose an attached download.");
   const candidates: CacheCandidate[] = [];
-  await collectCacheCandidates(runtime, settings, file.folder, candidates);
-  const candidate = candidates.find(value => value.path === file.path);
+  await collectCacheCandidates(runtime, await effectiveProfileSettings(runtime), folder, candidates);
+  const candidate = candidates.find(value => value.path === path);
   if (!candidate) return false;
   if (candidate.protected) throw new Error("Close the document, remove its favorite selection, and synchronize local edits before discarding the download.");
-  await clearSyncBaselineAction(runtime, id);
-  return removeDocumentAction(runtime, id);
+  return evictCacheCandidate(runtime, candidate);
 };
 
 
@@ -1723,7 +1902,11 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
 });
 
 const createDirectoryActions = (runtime: DocumentRuntime) => ({
+  updateCacheFreshness: (folderId: string, observed: readonly {
+    path: string; sizeBytes?: number; modifiedMs?: number; remoteFingerprint?: string; deleted?: boolean }[]) =>
+    runQueued(runtime, () => updateCacheFreshnessAction(runtime, folderId, observed)),
   cachedFiles: (folderId?: string) => runQueued(runtime, () => cachedFilesAction(runtime, folderId), "cachedFiles"),
+  clearDisposableDownloads: () => runQueued(runtime, () => clearDisposableDownloadsAction(runtime)),
   discardCachedFile: (id: string) => runQueued(runtime, () => discardCachedFileAction(runtime, id)),
   digestCachedFiles: (files: readonly { folderId: string; path: string }[]) =>
     runQueued(runtime, () => digestCachedFilesAction(runtime, files), "digestCachedFiles"),
@@ -1741,6 +1924,10 @@ const createDirectoryActions = (runtime: DocumentRuntime) => ({
   rename: (id: string, name: string) => runQueued(runtime, () => renameDocumentAction(runtime, id, name)),
   stat: (id: string) => runPublishedRead(runtime, () => statById(runtime, id)),
   list: (id: string) => runPublishedRead(runtime, () => listEntriesAction(runtime, id)),
+  grantStalePreview: (id: string) => runQueued(runtime, () => grantStalePreviewAction(runtime, id)),
+  providerStat: (id: string) => runPublishedRead(runtime, () => providerStatAction(runtime, id)),
+  providerList: (id: string) => runPublishedRead(runtime, () => providerListAction(runtime, id)),
+  providerOpen: (id: string, mode: string) => runQueued(runtime, () => providerOpenAction(runtime, id, mode)),
   create: (parentId: string, name: string, directory: boolean) =>
     runQueued(runtime, () => createEntryAction(runtime, parentId, name, directory)),
 });
@@ -1786,7 +1973,8 @@ const createVersionActions = (runtime: DocumentRuntime) => ({
 });
 
 const createCacheActions = (runtime: DocumentRuntime) => ({
-  enforceCacheQuota: () => runQueued(runtime, () => enforceCacheQuotaAction(runtime)),
+  enforceCacheQuota: (preserve?: { folderId: string; path: string }) =>
+    runQueued(runtime, () => enforceCacheQuotaAction(runtime, preserve)),
 });
 
 export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => {
@@ -1804,6 +1992,7 @@ export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => 
     pendingReceivedSettingsRevision: -1,
     settingsRefreshQueued: false,
     nextHandle: 0,
+    stalePreviewGrants: new Map(),
     closed: false,
     syncMutationRevision: 0,
     queue: Promise.resolve(),

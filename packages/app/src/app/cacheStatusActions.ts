@@ -17,12 +17,19 @@ export const refreshCachedStatuses = async (
     paths.map((path) => normalizePath(path)),
   );
   const next = new Set(state.favorites.cachedFileKeys);
+  const stale = new Set(state.favorites.staleFileKeys);
   for (const status of statuses) {
     const key = cachedFileKey(folderId, status.path);
     if (status.available) next.add(key);
     else next.delete(key);
+    if (status.stale) stale.add(key);
+    else stale.delete(key);
   }
   state.favorites.cachedFileKeys = next;
+  state.favorites.staleFileKeys = stale;
+  const changes = new Map(statuses.map(status => [cachedFileKey(folderId, status.path), status.stale === true]));
+  state.favorites.downloadedFiles = state.favorites.downloadedFiles.map(file =>
+    changes.has(file.key) ? { ...file, stale: changes.get(file.key) } : file);
 };
 
 export const refreshFolderRootCachedStatuses = async (

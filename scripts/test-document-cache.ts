@@ -23,11 +23,16 @@ test("password actions publish changes only after secure storage succeeds", asyn
   const { createDeviceActions } = await server.ssrLoadModule("/packages/app/src/app/deviceActions.ts") as typeof DeviceActions;
   const { createInitialState } = await server.ssrLoadModule("/packages/app/src/app/state.ts") as typeof AppState;
   const state = createInitialState(null);
+  state.session.isConnected = true;
   state.passwords.saved = { photos: "synthetic-old" };
   state.passwords.drafts = { photos: "synthetic-new" };
   let failSave = true, sessionUpdates = 0;
-  const actions = createDeviceActions({ state, client: {} as never,
-    sessionStore: { actions: { setFolderPasswords: async () => { sessionUpdates++; } } } as never,
+  const live = { ...createInitialSessionState(), phase: "connected" as const, remoteFs: {} as never, folders: [] };
+  const actions = createDeviceActions({ state, client: {
+    verifyFolderPassword: async () => ({ id: "photos", label: "Photos", readOnly: false, encrypted: true, needsPassword: false }),
+  } as never,
+    sessionStore: { actions: { setFolderPasswords: async () => { sessionUpdates++; },
+      refreshOverview: async () => undefined }, getState: () => live } as never,
     refreshOverview: async () => {}, refreshActiveView: async () => {}, refreshCurrentDeviceId: async () => {},
     savePasswords: async () => { if (failSave) throw new Error("Synthetic secure storage failure"); },
   });
@@ -521,7 +526,19 @@ test("cache migration verifies and removes plaintext originals", async t => {
   assert.deepEqual((await cache.platformAdapter.getCachedStatuses!("fixture-folder", ["", "nested", "sample.bin", "missing.bin"]))
     .map(status => status.available), [true, true, true, false]);
   assert.equal(legacyWrites, 0, "New downloads must not write the old plaintext cache");
-  const reused = await cache.platformAdapter.createFileDownloadSink!({ folderId: "fixture-folder", path: "sample.bin", name: "sample.bin", modifiedMs: 30 });
+  const unverified = await cache.platformAdapter.createFileDownloadSink!({
+    folderId: "fixture-folder", path: "sample.bin", name: "sample.bin", modifiedMs: 30,
+  });
+  await assert.rejects(unverified.begin({
+    folderId: "fixture-folder", path: "sample.bin", sizeBytes: 4, encrypted: false,
+  }), /Local edits/, "A manual download cannot overwrite an unacknowledged picker edit");
+  await unverified.abort(new Error("Manual overwrite rejected"));
+  // An explicitly verified resolution is allowed to reuse the existing blocks.
+  const currentHash = createHash("sha256").update(Uint8Array.of(9, 2, 3, 4)).digest("hex");
+  const reused = await cache.platformAdapter.createFileDownloadSink!({
+    folderId: "fixture-folder", path: "sample.bin", name: "sample.bin",
+    modifiedMs: 30, expectedLocalHash: currentHash,
+  });
   await reused.begin({ folderId: "fixture-folder", path: "sample.bin", sizeBytes: 4, encrypted: false });
   const ranges = [{ offset: 0, size: 3 }];
   assert.equal((await reused.digestCachedRanges!(ranges)).length, 1);

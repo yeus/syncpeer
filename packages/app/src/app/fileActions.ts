@@ -30,7 +30,7 @@ import {
   restoreAfterTransportFailure,
 } from "./actionSupport.ts";
 import type { TransferRuntime } from "./transferRuntime.ts";
-import { refreshFolderRootCachedStatuses } from "./cacheStatusActions.ts";
+import { refreshCachedStatuses, refreshFolderRootCachedStatuses } from "./cacheStatusActions.ts";
 import { updateCachedKey } from "./downloadPolicies.ts";
 
 interface FileActionContext {
@@ -286,6 +286,11 @@ const finalizeDownload = async (
   const rateBps = averageRateBps(downloadResult.bytesWritten, elapsedMs);
   recordDownloadedFile(run, remoteModifiedMs, downloadResult);
   await refreshFolderRootCachedStatuses(run.context.state, run.context.client, [run.folderId]);
+  await refreshCachedStatuses(run.context.state, run.context.client, run.folderId, [run.path]).catch(() => undefined);
+  if (run.context.state.favorites.showDownloadedFiles) {
+    run.context.state.favorites.downloadedFiles = await run.context.client.listCachedFiles()
+      .catch(() => run.context.state.favorites.downloadedFiles);
+  }
   run.outcome = "completed";
   announceDownloadComplete(run, downloadResult, elapsedMs, rateBps);
 };
@@ -375,6 +380,11 @@ const downloadWithServiceJob = async (context: FileActionContext,
       if (status.phase === "completed") {
         updateCachedKey(state, folderId, path, true);
         await refreshFolderRootCachedStatuses(state, client, [folderId]);
+        await refreshCachedStatuses(state, client, folderId, [path]).catch(() => undefined);
+        if (state.favorites.showDownloadedFiles) {
+          state.favorites.downloadedFiles = await client.listCachedFiles()
+            .catch(() => state.favorites.downloadedFiles);
+        }
         transfers.setDownloadNotice(`Downloaded ${name}`, 4000);
         if (openAfterDownload) await context.openCachedFile(folderId, path);
         return;
@@ -452,7 +462,37 @@ const openOrDownloadFile = async (
   path: string,
   name: string,
 ): Promise<void> => {
-  if (cacheFileKeyExists(context.state, folderId, path)) {
+  const { state, client } = context;
+  const remoteFs = state.session.isConnected ? state.session.remoteFs : null;
+  let remoteAvailable = false;
+  if (remoteFs) {
+    // Authenticated directory metadata; a missing entry is NOT a tombstone.
+    const parent = path.split("/").slice(0, -1).join("/");
+    const entries = await remoteFs.readDir(folderId, parent).catch(() => []);
+    const remote = entries.find(entry => entry.path === path && entry.type === "file" && !entry.invalid);
+    if (remote) {
+      remoteAvailable = true;
+      await client.refreshCachedFreshness?.(folderId, [{
+        path, sizeBytes: remote.size, modifiedMs: remote.modifiedMs,
+        ...(remote.fingerprint ? { remoteFingerprint: remote.fingerprint } : {}),
+      }]);
+    }
+  }
+  const [status] = await client.getCachedStatuses(folderId, [path]);
+  if (status) await refreshCachedStatuses(state, client, folderId, [path]);
+  const cached = status ? status.available || status.stale === true : cacheFileKeyExists(state, folderId, path);
+  if (status?.stale) {
+    if (remoteAvailable) {
+      await downloadFile(context, folderId, path, name, { openAfterDownload: true });
+    } else {
+      await context.openCachedFile(folderId, path);
+    }
+    return;
+  }
+  if (cached) {
+    if (remoteFs && !remoteAvailable && typeof window !== "undefined" && !window.confirm(
+      "The current peer version could not be verified. Open this cached copy anyway?"
+    )) return;
     await context.openCachedFile(folderId, path);
     return;
   }

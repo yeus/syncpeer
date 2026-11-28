@@ -317,6 +317,11 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
           invoke.reject("Document access requires Android 8 or newer."); return@Thread
         }
         val show = request.optString("operation") == "show"
+        val previewStale = show && request.optBoolean("previewStale", false)
+        if (previewStale) {
+          val preview = JSONObject().put("operation", "grantStalePreview").put("id", request.getString("id"))
+          activity.applicationContext.contentResolver.call(uri, "syncpeerDocumentCommand", preview.toString(), null)
+        }
         if (show) request.put("operation", "stat")
         val result = activity.applicationContext.contentResolver.call(uri, "syncpeerDocumentCommand", request.toString(), null)
         if (show) {
@@ -325,7 +330,8 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
           val directory = metadata.getBoolean("directory")
           val mime = if (directory) DocumentsContract.Document.MIME_TYPE_DIR else guessMimeType(metadata.getString("name"))
           val intent = Intent(Intent.ACTION_VIEW).setDataAndType(document, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            .addFlags(if (previewStale) Intent.FLAG_GRANT_READ_URI_PERMISSION
+              else Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
           activity.runOnUiThread {
             try {
               activity.startActivity(if (directory) intent else Intent.createChooser(intent, "Open with"))

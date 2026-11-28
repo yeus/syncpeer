@@ -1072,7 +1072,7 @@ class TauriAdapters {
           throw error;
         }
       },
-      show: async id => { await this.invokeWithLogging("syncpeer_document_command", { request: { operation: "show", id } }); },
+      show: async (id, previewStale) => { await this.invokeWithLogging("syncpeer_document_command", { request: { operation: "show", id, previewStale: previewStale === true } }); },
     });
   }
 

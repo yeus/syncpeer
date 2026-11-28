@@ -517,6 +517,25 @@ const syncFolderFavorites = async (args: {
     return favoriteFolderResults(folder.id, favorites, "unavailable",
       error instanceof Error ? error.message : "Document folder is unavailable.");
   }
+  // Manual downloads are not auto-synced, but their freshness is still observed.
+  // Never infer remote deletion from a missing index record; require a tombstone.
+  const manual = cached.filter(file => !isInternalReplicaPath(file.path) &&
+    classifyFavoritePath({ folderId: folder.id, path: file.path, kind: "file" },
+      favorites, exclusions, patterns).status !== "favorite");
+  for (let offset = 0; offset < manual.length; offset += 256) {
+    if (shouldYield?.()) return deferred();
+    const observed = (await Promise.all(manual.slice(offset, offset + 256).map(async file => {
+      // A failed informational freshness probe must not abort real favorite sync.
+      const remote = await remoteFs.indexedFile(folder.id, file.path).catch(() => null);
+      if (!remote || remote.invalid || (remote.type !== "file" && !remote.deleted)) return null;
+      return { path: file.path, deleted: remote.deleted === true,
+        sizeBytes: remote.size, modifiedMs: remote.modifiedMs,
+        ...(remote.fingerprint ? { remoteFingerprint: remote.fingerprint } : {}) };
+    }))).filter(value => value !== null);
+    if (observed.length) {
+      await documents.updateCacheFreshness(folder.id, observed).catch(() => undefined);
+    }
+  }
   let itemOrdinal = 0, itemCount = 0;
   const context: FavoriteContext = { documents, remoteFs, folderId: folder.id, storageId: folder.storageId,
     cached: new Map(cached.map(file => [file.path, file])), entries: state.entries, renames: state.renames,

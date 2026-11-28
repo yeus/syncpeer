@@ -5,6 +5,8 @@ import { useTemporaryMetadataRoot } from "./node-storage-fixture.ts";
 useTemporaryMetadataRoot();
 import { sha256 } from "@noble/hashes/sha2.js";
 import { readReplicaBlock, scanReplicaIndex } from "../packages/core/dist/sync/replicaIndex.js";
+import type { ReplicaIndex } from "../packages/core/dist/sync/replicaIndex.js";
+import type { BepFileInfo } from "../packages/core/dist/core/protocol/bep.js";
 import { planReplicaMerge } from "../packages/core/dist/sync/replicaMerge.js";
 import { advanceVersionVector, mergeVersionVectors } from "../packages/core/dist/core/protocol/versionVector.js";
 import { receiveReplicaFiles } from "../packages/core/dist/sync/replicaReceive.js";
@@ -32,6 +34,102 @@ for (const size of [256 * 1024, 16 * 1024 * 1024]) test(`replica serves publishe
   index.files.file.info.blocks[0].size = oversized;
   await assert.rejects(readReplicaBlock(index, async () => assert.fail("Oversized read"),
     { ...request, size: oversized }, sha256), /published/);
+});
+
+test("cache withdrawal frees ciphertext without a causal deletion and rehydrates from an unchanged peer", async () => {
+  const { memoryReplicaStorage } = await import("./lan-test/replica-storage.ts");
+  const { createFolderReplica } = await import("../packages/core/dist/sync/replicaStorage.js");
+  const { encodeReplicaIndex, decodeReplicaIndex } = await import("../packages/core/dist/sync/replicaPersistence.js");
+  const makePeer = (counter: string) => {
+    const { files, storage: native } = memoryReplicaStorage();
+    let persisted: Uint8Array | null = null;
+    let failRemoval = false;
+    const storage = { ...native,
+      withLock: async <T>(action: () => Promise<T>) => action(),
+      loadIndex: async () => persisted ? decodeReplicaIndex(persisted) : null,
+      saveIndex: async (index: ReplicaIndex) => {
+        persisted = encodeReplicaIndex(index);
+      },
+      archive: async () => {},
+      remove: async (path: string, directory: boolean) => {
+        if (failRemoval) { failRemoval = false; throw new Error("Simulated interrupted unlink"); }
+        await native.remove(path, directory);
+      },
+      createSink: async (info: { name: string; size?: number }) => {
+        const sink = await native.createSink(info.name, Number(info.size ?? 0));
+        return { ...sink, begin: async () => {} };
+      },
+    };
+    const replica = () => createFolderReplica(storage, counter, sha256);
+    return { files, native, replica, failNextRemoval: () => { failRemoval = true; },
+      savedIndex: () => persisted ? decodeReplicaIndex(persisted) : null,
+      injectPending: (info: BepFileInfo) => {
+        persisted = encodeReplicaIndex({ ...decodeReplicaIndex(persisted!), pending: info });
+      } };
+  };
+  const primary = makePeer("1"), secondary = makePeer("2");
+  const original = new TextEncoder().encode("unchanged remote bytes");
+  const writer = await primary.native.createSink("keepass.kdbx", original.length);
+  await writer.write(0, original); await writer.commit();
+  const a = primary.replica(), b = secondary.replica();
+  const [available] = await a.scan();
+  assert.equal(await b.receive!("folder", [available], a.readBlock), true);
+  assert.deepEqual(await b.readBlock("keepass.kdbx", 0, original.length), original);
+  const before = (await b.scan())[0]!;
+  secondary.failNextRemoval();
+  await assert.rejects(b.evictCachedFile!("keepass.kdbx", before.version!), /interrupted unlink/);
+  assert.equal(secondary.files.has("keepass.kdbx"), true, "Crash after journal retains recoverable extra bytes");
+  assert.equal(secondary.savedIndex()!.files["keepass.kdbx"]!.cacheEvicted, true);
+  const restarted = secondary.replica();
+  assert.equal((await restarted.scan())[0]?.invalid, true, "Restart never invents a tombstone");
+  assert.equal(secondary.files.has("keepass.kdbx"), false,
+    "Startup finishes an interrupted unlink without another causal update");
+  await assert.rejects(restarted.readBlock("keepass.kdbx", 0, original.length), /unavailable/);
+  assert.equal(await restarted.evictCachedFile!("keepass.kdbx", before.version!), false,
+    "Already withdrawn bytes cannot cause a second eviction");
+  const evicted = (await restarted.scan())[0]!;
+  assert.equal(evicted.deleted, false);
+  assert.equal(evicted.invalid, true);
+  assert.deepEqual(evicted.version, before.version);
+  assert.equal((await restarted.publishedFiles())[0]?.invalid, true);
+  assert.equal(await a.receive!("folder", await restarted.publishedFiles(), restarted.readBlock), false,
+    "A remote invalid/unavailable record must not delete or corrupt the valid peer");
+  assert.deepEqual(await a.readBlock("keepass.kdbx", 0, original.length), original);
+  assert.deepEqual((await a.scan())[0]?.version, before.version,
+    "The peer has never been asked to delete its copy");
+  assert.equal(await restarted.receive!("folder", await a.scan(), a.readBlock), false,
+    "Ordinary remote index refresh must not silently re-download an evicted nonfavorite");
+  assert.equal((await restarted.scan())[0]?.invalid, true);
+  assert.equal(await restarted.rehydrateCachedFile!("folder", (await a.scan())[0]!, a.readBlock), true,
+    "Only an explicit download or favorite selection restores the withdrawn bytes");
+  assert.deepEqual(await restarted.readBlock("keepass.kdbx", 0, original.length), original);
+  assert.equal((await restarted.scan())[0]?.invalid, false);
+  assert.equal((await restarted.scan())[0]?.deleted, false);
+  assert.deepEqual((await restarted.scan())[0]?.version, before.version,
+    "A local-only cache withdrawal and restoration do not advance causal history");
+  const availableAgain = (await restarted.scan())[0]!;
+  assert.equal(await restarted.evictCachedFile!("keepass.kdbx", availableAgain.version!), true);
+  const rehydrating = await secondary.native.createSink("keepass.kdbx", original.length);
+  await rehydrating.write(0, original);
+  await rehydrating.commit();
+  secondary.injectPending(availableAgain);
+  const replay = secondary.replica();
+  assert.equal((await replay.scan())[0]?.invalid, false,
+    "A committed re-download pending index finalization must not be unlinked on restart");
+  assert.deepEqual(await replay.readBlock("keepass.kdbx", 0, original.length), original);
+  assert.equal(await replay.evictCachedFile!("keepass.kdbx", availableAgain.version!), true);
+  const changedBytes = new TextEncoder().encode("remote newer data");
+  const changed = await primary.native.createSink("keepass.kdbx", changedBytes.length);
+  await changed.write(0, changedBytes); await changed.commit();
+  const [latest] = await a.scan();
+  assert.notDeepEqual(latest.version, availableAgain.version);
+  assert.equal(await replay.receive!("folder", [latest], a.readBlock), true,
+    "A new remote version advances metadata without implicitly downloading bytes");
+  assert.equal(secondary.files.has("keepass.kdbx"), false);
+  assert.equal((await replay.scan())[0]?.invalid, true);
+  assert.deepEqual((await replay.scan())[0]?.version, latest.version);
+  assert.equal(await replay.rehydrateCachedFile!("folder", latest, a.readBlock), true);
+  assert.deepEqual(await replay.readBlock("keepass.kdbx", 0, changedBytes.length), changedBytes);
 });
 
 test("replica scans preserve causal history across restarts and retain deletions", async () => {

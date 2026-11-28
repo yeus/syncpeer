@@ -16,7 +16,7 @@ export interface ReplicaEntry {
 export interface ReplicaIndex {
   format: 1;
   sequence: number;
-  files: Record<string, { revision: string; info: BepFileInfo }>;
+  files: Record<string, { revision: string; info: BepFileInfo; cacheEvicted?: true }>;
   pending?: BepFileInfo;
 }
 
@@ -49,7 +49,11 @@ export interface LocalFolderReplica {
   readCapturedBlock?: ReplicaBlockReader;
   readBlock: ReplicaBlockReader;
   receive?: (folderId: string, files: BepFileInfo[], request: ReplicaBlockReader) => Promise<boolean>;
+  /** Explicitly restore an intentionally withdrawn file; ordinary peer index refreshes must not re-download it. */
+  rehydrateCachedFile?: (folderId: string, file: BepFileInfo, request: ReplicaBlockReader) => Promise<boolean>;
   edit?: (edit: LocalReplicaEdit) => Promise<BepFileInfo>;
+  /** Withdraw locally cached bytes without creating a BEP deletion or changing the file version. */
+  evictCachedFile?: (path: string, expectedVersion: BepVersionVector) => Promise<boolean>;
 }
 
 export async function readReplicaBlock(
@@ -64,8 +68,8 @@ export async function readReplicaBlock(
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size <= 0 || size > BEP_MAX_BLOCK_SIZE) {
     throw new Error("Requested replica block is not in the published index.");
   }
-  const candidates = Object.values(index?.files ?? {}).filter(entry => entry.info.name === path ||
-    (hash && entry.info.name.startsWith(`${path}.sync-conflict-`)));
+  const candidates = Object.entries(index?.files ?? {}).filter(([name, entry]) => !entry.cacheEvicted &&
+    (entry.info.name === path || (hash && name.startsWith(`${path}.sync-conflict-`)))).map(([, entry]) => entry);
   for (const { info } of candidates) {
     const block = info.blocks?.find(block => Number(block.offset) === offset && block.size === size &&
       (!hash || equalHash(block.hash, hash)));
@@ -153,6 +157,12 @@ export async function scanReplicaIndex(
   }
   for (const [name, entry] of entries) {
     const old = files[name];
+    // A durable cache-only withdrawal must not be interpreted as an external
+    // deletion after restart. An unexpected write is a recovery issue, not a new version.
+    if (old?.cacheEvicted) {
+      if (entry.revision !== old.revision) throw new Error("Locally evicted replica changed unexpectedly.");
+      continue;
+    }
     if (entry.type === "directory" && old?.info.type === 1 && !old.info.deleted) {
       files[name] = { ...old, revision: entry.revision };
       continue;
@@ -168,7 +178,7 @@ export async function scanReplicaIndex(
     } };
   }
   for (const [name, old] of Object.entries(files)) {
-    if (entries.has(name) || old.info.deleted) continue;
+    if (entries.has(name) || old.info.deleted || old.cacheEvicted) continue;
     files[name] = { revision: "deleted", info: { ...old.info, size: 0, blocks: [], deleted: true,
       sequence: ++sequence, version: advanceVersionVector(old.info.version, deviceCounterId) } };
   }

@@ -3,6 +3,8 @@ import { hashReplicaEntry, readReplicaBlock, scanReplicaIndex, type LocalReplica
 import { receiveReplicaFiles, type ReplicaDestination } from "./replicaReceive.js";
 import { advanceVersionVector, compareConcurrentVersionCounters } from "../core/protocol/versionVector.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
+import { compareVersionVectors } from "./folderSync.js";
+import { planReplicaMerge } from "./replicaMerge.js";
 import { equalHash, validateBlockPlan } from "../transfer/blockReuse.js";
 
 export interface ReplicaStorage extends ReplicaDestination {
@@ -18,11 +20,28 @@ export function createFolderReplica(
 ) {
   const scan = async () => {
     const previous = await storage.loadIndex();
+    // Complete a previously journaled eviction on restart. If ciphertext
+    // changed after withdrawal, fail closed instead of deleting local edits.
+    if (previous && Object.values(previous.files).some(entry => entry.cacheEvicted)) {
+      const present = new Map((await storage.listEntries()).map(entry => [entry.path, entry]));
+      for (const [path, entry] of Object.entries(previous.files)) {
+        if (!entry.cacheEvicted || !present.has(path) ||
+            (previous.pending?.name === path && !previous.pending.deleted)) continue;
+        const actual = present.get(path)!;
+        if (actual.type !== "file" || actual.revision !== entry.revision) {
+          throw new Error("Interrupted cache eviction found changed bytes; recovery required.");
+        }
+        await storage.remove(path, false);
+        await storage.flushChanges([path]);
+      }
+    }
     const index = await scanReplicaIndex(storage, deviceCounterId, previous, hash);
     if (previous?.pending) await storage.flushChanges([previous.pending.name]);
     await storage.saveIndex(index);
     return index;
   };
+  const visibleInfo = (entry: ReplicaIndex["files"][string]): BepFileInfo =>
+    entry.cacheEvicted ? { ...entry.info, invalid: true } : entry.info;
   return {
     edit: (edit: LocalReplicaEdit) => storage.withLock(async () => {
       assertReplicaPath(edit.path);
@@ -77,7 +96,36 @@ export function createFolderReplica(
         }, hash, edit.method === "write");
       return (await storage.loadIndex())!.files[edit.path].info;
     }),
-    publishedFiles: async () => Object.values((await storage.loadIndex())?.files ?? {}).map(entry => entry.info),
+    evictCachedFile: (path: string, expectedVersion: BepFileInfo["version"]) => storage.withLock(async () => {
+      assertReplicaPath(path);
+      if (isInternalReplicaPath(path) || !expectedVersion) throw new Error("Invalid cache eviction target.");
+      const index = await scan(), current = index.files[path];
+      if (!current || current.info.deleted || current.info.invalid ||
+          Number(current.info.type ?? 0) !== 0 ||
+          compareConcurrentVersionCounters(current.info.version ?? {}, expectedVersion) !== 0) {
+        throw new Error("Cached file changed before eviction.");
+      }
+      const physical = (await storage.listEntries()).find(entry => entry.path === path);
+      if (!physical) {
+        if (current.cacheEvicted) return false;
+        throw new Error("Cached file disappeared before eviction.");
+      }
+      if (physical.type !== "file" || physical.revision !== current.revision) {
+        throw new Error("Cached file changed before eviction.");
+      }
+      if (!current.cacheEvicted) {
+        const next: ReplicaIndex = { ...index, sequence: index.sequence + 1,
+          files: { ...index.files, [path]: { ...current, cacheEvicted: true,
+            info: { ...current.info, sequence: index.sequence + 1 } } } };
+        // Durable withdrawal FIRST, physical unlink second. A crash in between
+        // can leave extra bytes, never an undeclared remote deletion.
+        await storage.saveIndex(next);
+      }
+      await storage.remove(path, false);
+      await storage.flushChanges([path]);
+      return true;
+    }),
+    publishedFiles: async () => Object.values((await storage.loadIndex())?.files ?? {}).map(visibleInfo),
     readCapturedBlock: async (path: string, offset: number, size: number, expectedHash?: Uint8Array) => {
       // A local reader holds an authenticated descriptor from a committed index.
       // Read the ciphertext directly rather than reloading the complete index
@@ -85,6 +133,8 @@ export function createFolderReplica(
       assertReplicaPath(path);
       if (isInternalReplicaPath(path) || !expectedHash || expectedHash.length !== 32)
         throw new Error("Invalid captured block.");
+      const current = (await storage.loadIndex())?.files[path];
+      if (current?.cacheEvicted) throw new Error("Evicted replica has no locally available blocks.");
       const data = await storage.readRange(path, offset, size).catch(() => undefined);
       if (data) {
         if (data.length === size && equalHash(await hash(data), expectedHash)) return data;
@@ -92,9 +142,20 @@ export function createFolderReplica(
       }
       return readReplicaBlock(await storage.loadIndex(), storage.readRange, { path, offset, size, hash: expectedHash }, hash);
     },
-    scan: () => storage.withLock(async () => Object.values((await scan()).files).map(entry => entry.info)),
+    scan: () => storage.withLock(async () => Object.values((await scan()).files).map(visibleInfo)),
     receive: (folderId: string, files: BepFileInfo[], request: ReplicaBlockReader) => storage.withLock(async () =>
       receiveReplicaFiles(folderId, await scan(), files, storage, request, hash)),
+    rehydrateCachedFile: (folderId: string, file: BepFileInfo, request: ReplicaBlockReader) =>
+      storage.withLock(async () => {
+        assertReplicaPath(file.name);
+        const index = await scan(), record = index.files[file.name];
+        if (!record?.cacheEvicted || file.deleted || file.invalid ||
+            compareVersionVectors(record.info.version, file.version) !== "equal" ||
+            planReplicaMerge(record.info, file).action !== "keep") {
+          throw new Error("Requested cache restore is not the previously withdrawn file.");
+        }
+        return receiveReplicaFiles(folderId, index, [file], storage, request, hash, false, true);
+      }),
     // Serving blocks must not wait on a receive lock: both peers may pull concurrently.
     readBlock: async (path: string, offset: number, size: number, expectedHash?: Uint8Array) =>
       readReplicaBlock(await storage.loadIndex(), storage.readRange, { path, offset, size, hash: expectedHash }, hash),

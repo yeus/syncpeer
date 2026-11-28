@@ -158,9 +158,25 @@ function digestCachedFiles({ documents, command }: DocumentCommandContext) {
 }
 
 function cachedStatuses({ documents, command, text }: DocumentCommandContext) {
-  if (!Array.isArray(command.paths) || command.paths.length > 4096 || command.paths.some(path => typeof path !== "string" || path.length > 4096)) throw new Error("Invalid document paths.");
+  if (!Array.isArray(command.paths) || command.paths.length > 4096 ||
+    command.paths.some(path => typeof path !== "string" || path.length > 4096)) {
+    throw new Error("Invalid document paths.");
+  }
   return documents.cachedStatuses(text("folderId"), command.paths);
 }
+
+function updateCacheFreshness({ documents, command, text }: DocumentCommandContext) {
+  if (!Array.isArray(command.observed) || command.observed.length > 4096 ||
+    command.observed.some(item => !item || typeof item !== "object" ||
+      typeof item.path !== "string" || !item.path || item.path.length > 4096 ||
+      (item.sizeBytes !== undefined && (!Number.isSafeInteger(item.sizeBytes) || item.sizeBytes < 0)) ||
+      (item.modifiedMs !== undefined && (!Number.isSafeInteger(item.modifiedMs) || item.modifiedMs < 0)) ||
+      (item.deleted !== undefined && typeof item.deleted !== "boolean"))) {
+    throw new Error("Invalid remote cache observations.");
+  }
+  return documents.updateCacheFreshness(text("folderId"), command.observed);
+}
+
 
 function recordFavoriteResolution({ documents, command, text }: DocumentCommandContext) {
   if (command.resolution !== "keep-local" && command.resolution !== "keep-remote") {
@@ -290,7 +306,16 @@ const commandHandlers: Record<string, CommandHandler> = {
   loadDirectorySnapshot: ({ documents, command, text }) => documents.loadDirectorySnapshot(text("folderId"), text("sourceDeviceId"),
     command.path === "" ? "" : text("path")),
   saveDirectorySnapshot,
-  enforceCacheQuota: ({ documents }) => documents.enforceCacheQuota(),
+  enforceCacheQuota: ({ documents, command }) => {
+    if (command.preserve === undefined) return documents.enforceCacheQuota();
+    const preserve = command.preserve as { folderId?: unknown; path?: unknown } | null;
+    if (!preserve || typeof preserve !== "object" || Array.isArray(preserve) ||
+      typeof preserve.folderId !== "string" || !preserve.folderId || preserve.folderId.length > 256 ||
+      typeof preserve.path !== "string" || !preserve.path || preserve.path.length > 4096) {
+      throw new Error("Invalid cache quota exemption.");
+    }
+    return documents.enforceCacheQuota({ folderId: preserve.folderId, path: preserve.path });
+  },
   saveProfileSettings,
   saveConnectionPasswords,
   mergeConnectionPasswords,
@@ -307,6 +332,8 @@ const commandHandlers: Record<string, CommandHandler> = {
   cachedFiles: ({ documents }) => documents.cachedFiles(),
   digestCachedFiles,
   folderFiles: ({ documents, text }) => documents.cachedFiles(text("folderId")),
+  updateCacheFreshness,
+  clearDisposableDownloads: ({ documents }) => documents.clearDisposableDownloads(),
   cachedStatuses,
   versions: ({ documents, text }) => documents.versions(text("id")),
   restoreVersion: ({ documents, text }) => documents.restoreVersion(text("id"), text("versionId")),
@@ -341,6 +368,10 @@ const commandHandlers: Record<string, CommandHandler> = {
   stat: ({ documents, text }) => documents.stat(text("id")),
   list: ({ documents, text }) => documents.list(text("id")),
   create: createDocument,
+  grantStalePreview: ({ documents, text }) => documents.grantStalePreview(text("id")),
+  providerStat: ({ documents, text }) => documents.providerStat(text("id")),
+  providerList: ({ documents, text }) => documents.providerList(text("id")),
+  providerOpen: ({ documents, text }) => documents.providerOpen(text("id"), text("mode")),
   open: ({ documents, text }) => documents.open(text("id"), text("mode")),
   size: ({ documents, integer }) => documents.size(integer("handle")),
   read: readDocument,

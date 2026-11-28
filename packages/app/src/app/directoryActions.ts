@@ -362,6 +362,10 @@ class DirectoryActionsRuntime {
   };
 
   private openDownloadedFilesPanel = async () => {
+    if (this.state.favorites.showDownloadedFiles) {
+      this.state.favorites.showDownloadedFiles = false;
+      return;
+    }
     if (this.state.favorites.isLoadingDownloadedFiles) return;
     this.state.favorites.isLoadingDownloadedFiles = true;
     try {
@@ -376,11 +380,18 @@ class DirectoryActionsRuntime {
 
   private clearAllCache = async () => {
     if (this.state.favorites.isClearingCache || this.state.favorites.isRemovingCachedFile) return;
+    if (typeof window !== "undefined" && !window.confirm(
+      "Clear disposable cached downloads? Favorites, open documents and unsynchronized edits will be kept."
+    )) return;
     this.state.favorites.isClearingCache = true;
     try {
       await this.client.clearCache();
-      this.state.favorites.cachedFileKeys = new Set();
-      this.state.favorites.downloadedFiles = [];
+      const retained = await this.client.listCachedFiles();
+      this.state.favorites.downloadedFiles = retained;
+      this.state.favorites.cachedFileKeys = new Set(retained.filter(file => !file.stale).map(file => file.key));
+      this.state.favorites.staleFileKeys = new Set(retained.filter(file => file.stale).map(file => file.key));
+      await refreshFolderRootCachedStatuses(this.state, this.client,
+        [...new Set(retained.map(file => file.folderId))]);
     } catch (error) {
       reportActionError(this.state, "clear_cache.failed", error);
     } finally {
@@ -422,10 +433,17 @@ class DirectoryActionsRuntime {
 };
 
   private openCachedFile = (folderId: string, path: string) =>
-  this.openCachedTarget("open_cached_file.failed", () => this.client.openCachedFile(folderId, path), {
-    folderId,
-    path,
-  });
+    this.openCachedTarget("open_cached_file.failed", async () => {
+      const [status] = await this.client.getCachedStatuses(folderId, [path]);
+      if (status?.stale) {
+        if (typeof window !== "undefined" && !window.confirm(
+          "This cached file is outdated. Open the old copy read-only? Cancel to keep it closed; use Update to refresh it."
+        )) return;
+        await this.client.openCachedFile(folderId, path, true);
+        return;
+      }
+      await this.client.openCachedFile(folderId, path);
+    }, { folderId, path });
 
   private openCachedFileDirectory = (folderId: string, path: string) =>
   this.openCachedTarget(

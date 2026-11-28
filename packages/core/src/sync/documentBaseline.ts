@@ -12,9 +12,12 @@ const validate = (value: NonNullable<CachedFileRecord["syncBaseline"]>) => {
     !Number.isSafeInteger(value.modifiedMs) || value.modifiedMs < 0 ||
     (value.versionKey !== undefined && (typeof value.versionKey !== "string" || value.versionKey.length > 4096 ||
       !/^(?:\d+:\d+(?:,\d+:\d+)*)?$/.test(value.versionKey))) ||
+    (value.remoteFingerprint !== undefined && (typeof value.remoteFingerprint !== "string" ||
+      value.remoteFingerprint.length > 256 || !/^[A-Za-z0-9:_-]{1,256}$/.test(value.remoteFingerprint))) ||
     (value.localDeletion !== undefined && value.localDeletion !== true)) throw new Error("Invalid document sync baseline.");
   return { hash: value.hash, sizeBytes: value.sizeBytes, modifiedMs: value.modifiedMs,
     ...(value.versionKey === undefined ? {} : { versionKey: value.versionKey }),
+    ...(value.remoteFingerprint === undefined ? {} : { remoteFingerprint: value.remoteFingerprint }),
     ...(value.localDeletion === true ? { localDeletion: true as const } : {}) };
 };
 export async function loadDocumentBaseline(bytes: ReplicaByteStorage, folderKey: Uint8Array, path: string) {

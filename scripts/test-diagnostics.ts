@@ -144,11 +144,13 @@ const main = async (): Promise<void> => {
     {
       name: "Android document replacement unit tests",
       command: "bash",
-      args: ["packages/tauri-shell/src-tauri/gen/android/gradlew", "-p", "packages/tauri-shell/src-tauri/gen/android",
-        ":tauri-plugin-syncpeer-android:testDebugUnitTest", "--no-daemon"],
+      args: ["packages/tauri-shell/src-tauri/gen/android/gradlew", "-p",
+        "packages/tauri-shell/src-tauri/plugins/syncpeer-android/android",
+        "testDebugUnitTest", "--no-daemon"],
       skipReason: () => (process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT)
         && fs.existsSync("packages/tauri-shell/src-tauri/gen/android/gradlew")
-        ? undefined : "Android SDK/generated project is not configured",
+        && fs.existsSync("packages/tauri-shell/src-tauri/plugins/syncpeer-android/android/settings.gradle")
+        ? undefined : "Android SDK or standalone plugin Gradle project is not configured",
     },
     {
       name: "Folder synchronization diagnostics",

@@ -66,14 +66,17 @@ const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const verifyReleaseApk = (apk) => {
   const config = readJson(path.join(root, "packages/tauri-shell/src-tauri/tauri.conf.json"));
   const override = process.env.SYNCPEER_ANDROID_BUILD_CONFIG;
-  const expectedVersion = (override && readJson(path.resolve(override)).version) || config.version;
+  const buildConfig = override ? readJson(path.resolve(override)) : {};
+  const expectedVersion = buildConfig.version || config.version;
+  const expectedCode = buildConfig.bundle?.android?.versionCode ?? config.bundle?.android?.versionCode;
   const metadata = readJson(path.join(path.dirname(apk), "output-metadata.json"));
   const outputName = metadata.elements?.[0]?.outputFile;
   const fileName = path.basename(apk);
   if (metadata.applicationId !== config.identifier ||
       metadata.elements?.[0]?.versionName !== expectedVersion ||
+      (expectedCode !== undefined && metadata.elements?.[0]?.versionCode !== expectedCode) ||
       ![fileName, fileName.replace(/\.apk$/, "-unsigned.apk")].includes(outputName)) {
-    throw new Error("Android release APK metadata differs from the expected package, version or output file.");
+    throw new Error("Android release APK metadata differs from the expected package, version, versionCode or output file.");
   }
 
   const signer = process.env.SYNCPEER_APKSIGNER || "apksigner";

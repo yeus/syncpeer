@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { androidVersionCode } from "./android-version-code.mjs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -26,8 +27,8 @@ const keystoreB = path.join(temp, "upgrade-b.jks");
 const passwordA = crypto.randomBytes(18).toString("hex");
 const passwordB = crypto.randomBytes(18).toString("hex");
 const alias = "syncpeer-upgrade";
-const initialVersion = "0.6.1-rc.2";
-const alphaVersion = "0.7.0-alpha.1";
+const initialVersion = "0.7.0-alpha.1";
+const alphaVersion = "0.7.0-alpha.2";
 let emulator = null;
 let emulatorLog = null;
 let emulatorSerial = null;
@@ -149,7 +150,10 @@ const buildRelease = (label, version, keystorePath, keystorePassword) => {
   // Pass a build-only config rather than mutating tracked release metadata.
   // A killed sandbox must not leave the repository at a synthetic version.
   const configPath = path.join(temp, label + ".json");
-  fs.writeFileSync(configPath, JSON.stringify({ version }));
+  // alpha.1 used Tauri's legacy semver-derived code (7000). alpha.2 must
+  // preserve the signer while increasing the Android versionCode.
+  fs.writeFileSync(configPath, JSON.stringify(version === initialVersion ? { version } :
+    { version, bundle: { android: { versionCode: androidVersionCode(version) } } }));
   const output = path.join(temp, label + ".apk");
   const keytool = path.join(javaHome, "bin", "keytool");
   const cert = capture(keytool, ["-list", "-v", "-keystore", keystorePath, "-alias", alias,

@@ -8,6 +8,7 @@ import test from "node:test";
 import { profile } from "./android-emulator.mjs";
 import { isAndroidProjectInitialized, ensureAndroidProjectInitialized, ensureAndroidBackupPolicy } from "./android-project-init.mjs";
 import { webViewSelected } from "./test-android.mjs";
+import { androidVersionCode } from "./android-version-code.mjs";
 
 const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
@@ -46,6 +47,26 @@ test("Android 0.7.0 supports API 26, 29 and 36 only", () => {
     "packages/tauri-shell/src-tauri/plugins/syncpeer-android/editor-test-app/build.gradle.kts",
   ]) assert.match(fs.readFileSync(file, "utf8"), /minSdk = 26/);
 });
+test("Android versionCode is strictly ordered across alpha/beta/RC/stable and later patches", () => {
+  const versions = [
+    "0.7.0-alpha.1", "0.7.0-alpha.2", "0.7.0-beta.1",
+    "0.7.0-rc.1", "0.7.0", "0.7.1-alpha.1", "0.7.1",
+    "0.8.0-alpha.1", "0.8.0", "1.0.0",
+  ];
+  const codes = versions.map(androidVersionCode);
+  assert.equal(androidVersionCode("0.7.0-alpha.2"), 700_002);
+  assert.ok(codes.every((code, index) => index === 0 || code > codes[index - 1]));
+  assert.ok(androidVersionCode("0.7.0-alpha.2") > 7_000,
+    "Previously published alpha.1 used semver-only Tauri versionCode 7000");
+  for (const invalid of ["0.7.0-alpha.30", "0.7.0-rc.0", "0.7.0-nightly.1", "0.100.0"]) {
+    assert.throws(() => androidVersionCode(invalid));
+  }
+  const release = fs.readFileSync("scripts/release.mjs", "utf8");
+  const workflow = fs.readFileSync(".github/workflows/release.yml", "utf8");
+  assert.match(release, /tauriConfig\.bundle\.android\.versionCode = androidVersionCode\(version\)/);
+  assert.match(workflow, /node scripts\/android-version-code\.mjs --check/);
+});
+
 
 test("every app page has Android edge-to-edge status bar clearance", () => {
   const app = fs.readFileSync("packages/app/src/App.svelte", "utf8");
@@ -424,6 +445,17 @@ test("Android CI isolates the pinned NDK from runner image upgrades", () => {
       `${file} must reject accidental extra NDK versions in the isolated SDK.`);
   }
 });
+test("Android plugin JVM tests run from their own Gradle project", () => {
+  const runner = fs.readFileSync("scripts/test-diagnostics.ts", "utf8");
+  assert.match(runner, /"packages\/tauri-shell\/src-tauri\/plugins\/syncpeer-android\/android"/);
+  assert.match(runner, /"testDebugUnitTest", "--no-daemon"/);
+  assert.doesNotMatch(runner, /":tauri-plugin-syncpeer-android:testDebugUnitTest"/,
+    "Generated Gradle module paths may be stale after a sandbox or checkout move.");
+  const properties = fs.readFileSync(
+    "packages/tauri-shell/src-tauri/plugins/syncpeer-android/android/gradle.properties", "utf8");
+  assert.match(properties, /^android\.useAndroidX=true$/m);
+});
+
 
 test("release AppImage verifies its unchanged Type2 runtime before publishing", () => {
   const workflow = fs.readFileSync(".github/workflows/release.yml", "utf8");

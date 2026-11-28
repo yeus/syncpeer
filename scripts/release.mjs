@@ -3,6 +3,7 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { androidVersionCode } from "./android-version-code.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tauriConfigPath = "packages/tauri-shell/src-tauri/tauri.conf.json";
@@ -71,6 +72,10 @@ const collectConsistencyErrors = () => {
   const expected = projectVersion();
   const errors = [];
   const packageLock = readJson("package-lock.json");
+  const configuredCode = readJson(tauriConfigPath).bundle?.android?.versionCode;
+  if (configuredCode !== undefined && configuredCode !== androidVersionCode(expected)) {
+    errors.push(`Android versionCode ${configuredCode} does not match ${expected}`);
+  }
 
   for (const relativePath of packagePaths) {
     const packageJson = readJson(relativePath);
@@ -206,6 +211,7 @@ const updateReleaseMetadata = (version) => {
   updatePackageMetadata(version);
   const tauriConfig = readJson(tauriConfigPath);
   tauriConfig.version = version;
+  tauriConfig.bundle.android.versionCode = androidVersionCode(version);
   writeJson(tauriConfigPath, tauriConfig);
   for (const relativePath of cargoManifestPaths) updateCargoVersion(relativePath, version);
 

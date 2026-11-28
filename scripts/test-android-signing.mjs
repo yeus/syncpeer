@@ -369,6 +369,20 @@ test('release copy rejects stale version metadata without publishing an APK', (t
   assert.match(result.stderr, /metadata differs/i)
   assert.equal(fs.existsSync(path.join(setup.dir, 'dist')), false)
 })
+test('release copy rejects nonmonotonic Android versionCode metadata', (t) => {
+  const setup = releaseCopyFixture(t)
+  fs.writeFileSync(setup.testBuildConfig,
+    JSON.stringify({ version: '0.7.0-alpha.2', bundle: { android: { versionCode: 700002 } } }))
+  const metadata = JSON.parse(fs.readFileSync(setup.metadata, 'utf8'))
+  metadata.elements[0].versionName = '0.7.0-alpha.2'
+  metadata.elements[0].versionCode = 7000
+  fs.writeFileSync(setup.metadata, JSON.stringify(metadata))
+  const result = copyRelease(setup)
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /versionCode/i)
+  assert.equal(fs.existsSync(path.join(setup.dir, 'dist')), false)
+})
+
 
 test('release packaging refuses certificate override outside the isolated x86_64 harness', (t) => {
   const setup = releaseCopyFixture(t)

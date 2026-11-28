@@ -41,6 +41,9 @@ jobs:
             exit 1
           fi
           echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+      - name: Verify Android versionCode progression
+        run: node scripts/android-version-code.mjs --check
+
 
   appimage:
     name: Build AppImage

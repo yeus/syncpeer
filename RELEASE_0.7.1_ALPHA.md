@@ -1,12 +1,15 @@
 # Syncpeer 0.7.1 alpha evidence
 
-Status: **alpha.1 sandbox-ready.** All nine 0.7.1 requirements are implemented with recorded evidence and
-the full feasible sandbox gate is green, including both KeePass2Android peer acceptance variants. This is
-the boundary between autonomous sandbox work and alpha acceptance: external checks that need a physical
-phone, signing keys, compatible desktop hosts or a real relay soak are listed below as pending, not passed.
+Status: **alpha.1 sandbox gate green for the nine implemented requirements, but the expanded 0.7.1
+scope is not alpha-ready.** On 2026-11-29 a tenth 0.7.1 requirement, `folder-existing-directory-conversion`,
+was added as `planned` and is explicitly gated on an agent plan-mode clarification pass. The evidence
+below remains valid for the nine implemented requirements, including both KeePass2Android peer acceptance
+variants. Do not publish 0.7.1 alpha.1 as feature-complete until the new requirement is implemented and
+verified or explicitly moved out of 0.7.1.
 
-Source state: `c84f03b` **plus an uncommitted working tree**. No commit, tag, push or publication was
-performed. Treat the revision as "c84f03b + dirty tree" until a release commit exists.
+Source state: `d19976b` **plus an uncommitted catalog/planning update** adding the planned 0.7.1
+conversion requirement. No commit, tag, push or publication was performed. Treat the revision as
+"d19976b + dirty tree" until a release commit exists.
 
 ## Requirement status
 
@@ -21,6 +24,17 @@ performed. Treat the revision as "c84f03b + dirty tree" until a release commit e
 | `android-alpha2-document-runtime-reliability` | Implemented, headless + restart-verified | locked-vault list/stat/snapshot errors, concurrent enumeration+snapshot test, provider failure translator (JVM tests), device restart checks |
 | `android-alpha2-session-reliability` | Implemented, headless-verified (no device relay reproduction) | `test-relay-retry.ts` (6), `test-connection-management.ts` (57, incl. stale arbitration + single transition), plugin JVM tests |
 | `android-alpha2-metadata-memory-performance` | Implemented baseline + device numbers, no bottleneck reproduced | `test-metadata-benchmark.ts`, concurrent browse test, device PSS/RSS and listing timings |
+| `folder-existing-directory-conversion` | Planned; agent plan-mode clarification required before implementation | No implementation. Dry-run classification/counts, explicit confirmation, conflict preservation and bidirectional convergence acceptance are not run. |
+
+## Open 0.7.1 scope: existing-directory conversion
+
+`folder-existing-directory-conversion` (added 2026-11-29) asks for a guided conversion of a
+DocumentsProvider-backed shared folder to a normal native folder backed by an already existing directory
+such as `DCIM/Camera`, with a read-only dry run, explicit confirmation and normal bidirectional sync
+afterwards. It is not implemented. Per the catalog, implementation is gated on an agent plan-mode session
+that resolves the target-grant, merge/version, dry-run accuracy/cost, conflict UX, rollback/cleanup and
+Android storage questions recorded in the catalog row. This requirement was added after the alpha.1 gate
+evidence below was recorded, so that evidence does not cover it.
 
 ## Sandbox gate (run on this working tree)
 

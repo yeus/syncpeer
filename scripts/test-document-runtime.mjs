@@ -91,7 +91,9 @@ test("concurrent Android session bootstrap shares a single lifecycle owner", asy
       queueMicrotask(() => this.onmessage({ data: JSON.stringify({ id: request.__portId, result: null }) }));
     } };
   } };
-  const documents = { onSessionConfigurationChange() { subscriptions++; } };
+  const documents = { onSessionConfigurationChange() { subscriptions++; },
+    setRemoteDirectory() { /* the session owner installs its own listing */ },
+    setRemoteFetch() { /* previews are fetched through the session owner */ } };
   const start = () => context.syncpeerDocumentsCore.startSession(android, documents);
   const sessions = await Promise.all(Array.from({ length: 8 }, start));
   assert.equal(ports, 1);

@@ -120,24 +120,38 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
       Root.COLUMN_ICON,
     )
     val cursor = MatrixCursor(columns)
-    cursor.newRow().apply {
-      add(Root.COLUMN_ROOT_ID, ROOT_ID)
-      add(Root.COLUMN_DOCUMENT_ID, ROOT_DOCUMENT_ID)
-      add(Root.COLUMN_TITLE, "Syncpeer")
-      add(Root.COLUMN_SUMMARY, summary())
-      // DocumentsUI filters ACTION_CREATE_DOCUMENT roots by this flag.
-      // The virtual root itself remains non-creatable; attached folders accept writes.
-      add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD or Root.FLAG_SUPPORTS_CREATE)
-      add(Root.COLUMN_MIME_TYPES, "*/*")
-      add(Root.COLUMN_AVAILABLE_BYTES, null)
-      add(Root.COLUMN_ICON, applicationIcon())
+    // Core owns the root model; the provider only renders it.
+    val roots = runCatching {
+      command(JSONObject().put("operation", "providerRoots")) as JSONArray
+    }.getOrNull() ?: JSONArray()
+    if (roots.length() == 0) {
+      // The runtime may still be starting. DocumentsUI drops a provider with no
+      // roots, so fall back to the two known roots instead of showing nothing.
+      addRootRow(cursor, LOCAL_ROOT_ID, LOCAL_ROOT_DOCUMENT_ID, "Syncpeer")
+      addRootRow(cursor, ROOT_ID, ROOT_DOCUMENT_ID, "Syncpeer (all files)")
+      return cursor
+    }
+    for (index in 0 until roots.length()) {
+      val root = roots.getJSONObject(index)
+      cursor.newRow().apply {
+        add(Root.COLUMN_ROOT_ID, root.getString("rootId"))
+        add(Root.COLUMN_DOCUMENT_ID, root.getString("documentId"))
+        add(Root.COLUMN_TITLE, root.getString("title"))
+        add(Root.COLUMN_SUMMARY, summary())
+        // DocumentsUI filters ACTION_CREATE_DOCUMENT roots by this flag.
+        // The virtual root itself remains non-creatable; attached folders accept writes.
+        add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD or Root.FLAG_SUPPORTS_CREATE)
+        add(Root.COLUMN_MIME_TYPES, "*/*")
+        add(Root.COLUMN_AVAILABLE_BYTES, null)
+        add(Root.COLUMN_ICON, applicationIcon())
+      }
     }
     return cursor
   }
 
   override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
     val cursor = MatrixCursor(documentColumns(projection))
-    if (documentId == ROOT_DOCUMENT_ID) addRootDocument(cursor)
+    if (documentId == ROOT_DOCUMENT_ID || documentId == LOCAL_ROOT_DOCUMENT_ID) addRootDocument(cursor, documentId)
     else addDocument(cursor, command(JSONObject().put("operation", "providerStat").put("id", documentId)) as JSONObject)
     return cursor
   }
@@ -162,15 +176,11 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   }
 
   override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
-    if (documentId == ROOT_DOCUMENT_ID) return false
-    command(JSONObject().put("operation", "providerStat").put("id", documentId))
-    if (parentDocumentId == ROOT_DOCUMENT_ID) return true
-    val parentInfo = command(JSONObject().put("operation", "providerStat").put("id", parentDocumentId)) as JSONObject
-    if (!parentInfo.getBoolean("directory")) return false
-    val (parentFolder, parentPath) = splitDocumentId(parentDocumentId)
-    val (childFolder, childPath) = splitDocumentId(documentId)
-    return parentFolder == childFolder && childPath != parentPath &&
-      childPath.startsWith(if (parentPath.isEmpty()) "" else "$parentPath/")
+    if (documentId == ROOT_DOCUMENT_ID || documentId == LOCAL_ROOT_DOCUMENT_ID) return false
+    // Scope (Local vs All files) and subtree authority belong to core, not to
+    // string prefixes guessed by a shell.
+    return command(JSONObject().put("operation", "providerIsChild")
+      .put("parentId", parentDocumentId).put("childId", documentId)) as Boolean
   }
 
   override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path {
@@ -178,19 +188,22 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
     // directory (and to restore a previously selected SAF document).
     val child = if (childDocumentId == ROOT_DOCUMENT_ID) childDocumentId else
       (command(JSONObject().put("operation", "providerStat").put("id", childDocumentId)) as JSONObject).getString("id")
-    val ids = mutableListOf(ROOT_DOCUMENT_ID)
-    if (child != ROOT_DOCUMENT_ID) {
-      val (folderId, path) = splitDocumentId(child)
+    val scope = if (child.startsWith(LOCAL_SCOPE_PREFIX)) LOCAL_SCOPE_PREFIX else ""
+    val rootDocumentId = if (scope.isEmpty()) ROOT_DOCUMENT_ID else LOCAL_ROOT_DOCUMENT_ID
+    val rootId = if (scope.isEmpty()) ROOT_ID else LOCAL_ROOT_ID
+    val ids = mutableListOf(rootDocumentId)
+    if (child != rootDocumentId) {
+      val (folderId, path) = splitDocumentId(child.removePrefix(scope))
       val prefixes = listOf("") + path.split('/').filter { it.isNotEmpty() }
         .runningReduce { prefix, segment -> "$prefix/$segment" }
       for (prefix in prefixes) {
-        val id = "$folderId/$prefix"
+        val id = scope + "$folderId/$prefix"
         // Resolve each prefix through the core, preserving its canonical document ID.
         val metadata = command(JSONObject().put("operation", "providerStat").put("id", id)) as JSONObject
         ids.add(metadata.getString("id"))
       }
     }
-    if (parentDocumentId == null) return DocumentsContract.Path(ROOT_ID, ids)
+    if (parentDocumentId == null) return DocumentsContract.Path(rootId, ids)
     val index = ids.indexOf(parentDocumentId)
     if (index < 0) throw FileNotFoundException("Document is outside the requested tree.")
     return DocumentsContract.Path(null, ids.subList(index, ids.size))
@@ -232,9 +245,12 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
       } catch (error: Exception) {
         // Keep the service's plain session reason instead of replacing it with
         // an unexplained "peer session unavailable" at the plugin boundary.
-        val reason = owner.backgroundSessionStatus().optString("error")
-          .takeIf { it.isNotBlank() && it != "null" }
-          ?: safeSessionError(error)
+        // The operation's own failure is authoritative; the last background
+        // reason is only a fallback.
+        val reason = sessionFailureReason(
+          owner.backgroundSessionStatus().optString("error").takeIf { it.isNotBlank() && it != "null" },
+          error,
+        )
         // Log only the fixed, sanitized failure category, never the raw exception.
         if (context!!.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
           android.util.Log.w("SyncpeerRuntime", "session.command.failed reason=" + safeSessionError(error))
@@ -382,32 +398,48 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
           generateSequence(error as Throwable?) { it.cause }.take(4)
             .joinToString(">") { it.javaClass.simpleName })
       }
-      throw FileNotFoundException(documentCommandFailureMessage(error))
+      throw FileNotFoundException(documentProviderFailureMessage(error))
     }
   }
 
   private fun addDocument(cursor: MatrixCursor, value: JSONObject) {
     val directory = value.getBoolean("directory")
     val name = value.getString("name")
+    // Best-effort availability hint; filenames and MIME types never change for it.
+    val available = value.optBoolean("available", true)
     cursor.newRow().apply {
       add(Document.COLUMN_DOCUMENT_ID, value.getString("id"))
       add(Document.COLUMN_DISPLAY_NAME, name)
       add(Document.COLUMN_MIME_TYPE, if (directory) Document.MIME_TYPE_DIR else guessMimeType(name))
-      add(Document.COLUMN_FLAGS, if (directory) {
-        Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE
-      } else {
-        Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+      add(Document.COLUMN_FLAGS, when {
+        directory -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE
+        !available -> Document.FLAG_PARTIAL or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+        else -> Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
       })
       add(Document.COLUMN_SIZE, if (directory) null else value.getLong("size"))
       add(Document.COLUMN_LAST_MODIFIED, value.getLong("modifiedMs"))
-      add(Document.COLUMN_SUMMARY, null)
+      add(Document.COLUMN_SUMMARY, if (!available && !directory) "Remote only" else null)
     }
   }
 
-  private fun addRootDocument(cursor: MatrixCursor) {
+  private fun addRootRow(cursor: MatrixCursor, rootId: String, documentId: String, title: String) {
     cursor.newRow().apply {
-      add(Document.COLUMN_DOCUMENT_ID, ROOT_DOCUMENT_ID)
-      add(Document.COLUMN_DISPLAY_NAME, "Syncpeer")
+      add(Root.COLUMN_ROOT_ID, rootId)
+      add(Root.COLUMN_DOCUMENT_ID, documentId)
+      add(Root.COLUMN_TITLE, title)
+      add(Root.COLUMN_SUMMARY, summary())
+      add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD or Root.FLAG_SUPPORTS_CREATE)
+      add(Root.COLUMN_MIME_TYPES, "*/*")
+      add(Root.COLUMN_AVAILABLE_BYTES, null)
+      add(Root.COLUMN_ICON, applicationIcon())
+    }
+  }
+
+  private fun addRootDocument(cursor: MatrixCursor, documentId: String) {
+    cursor.newRow().apply {
+      add(Document.COLUMN_DOCUMENT_ID, documentId)
+      add(Document.COLUMN_DISPLAY_NAME,
+        if (documentId == LOCAL_ROOT_DOCUMENT_ID) "Syncpeer" else "Syncpeer (all files)")
       add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR)
       add(Document.COLUMN_FLAGS, 0)
       add(Document.COLUMN_SIZE, null)
@@ -444,5 +476,8 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   companion object {
     private const val ROOT_ID = "syncpeer"
     private const val ROOT_DOCUMENT_ID = "syncpeer-root"
+    private const val LOCAL_ROOT_ID = "syncpeer-local"
+    private const val LOCAL_ROOT_DOCUMENT_ID = "syncpeer-local-root"
+    private const val LOCAL_SCOPE_PREFIX = "local/"
   }
 }

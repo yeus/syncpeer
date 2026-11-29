@@ -428,8 +428,11 @@ class TauriAdapters {
 
   private async desktopDocuments() {
     return this.documentsOwner ??= (async () => {
-      const root = async (storageId: string) => this.invokeWithLogging<string>("syncpeer_profile_storage_root",
-        { request: { profileId: "documents", storageId } });
+      const root = async (storageId: string) => isNativeRootId(storageId)
+        ? this.invokeWithLogging<string>("syncpeer_native_folder_root", {
+          request: { action: "resolve", folderId: nativeRootIdOf(storageId) } })
+        : this.invokeWithLogging<string>("syncpeer_profile_storage_root",
+          { request: { profileId: "documents", storageId } });
       const storage = async (storageId: string) => this.nativeStorage(await root(storageId));
       const deviceId = await this.invokeWithLogging<string>("syncpeer_get_default_device_id");
       let counter = 0xcbf29ce484222325n;
@@ -1092,6 +1095,50 @@ class TauriAdapters {
     } : undefined;
   }
 
+  /**
+   * Register a user-selected plaintext directory and return the content root id.
+   * The shell validates and persists only the mapping; folder contents stay in
+   * place and are never copied into private storage.
+   */
+  private async registerNativeFolder(path?: string): Promise<string> {
+    if (this.platform === "android") {
+      // The shell owns the SAF picker and the persisted tree grant.
+      const folderId = await this.invokeWithLogging<string>("syncpeer_android_pick_native_folder");
+      return `${NATIVE_ROOT_PREFIX}${folderId}`;
+    }
+    if (!path) throw new Error("Choose a directory to keep this folder's files in.");
+    const folderId = randomNativeRootId();
+    await this.invokeWithLogging("syncpeer_native_folder_root", {
+      request: { action: "register", folderId, path },
+    });
+    return `${NATIVE_ROOT_PREFIX}${folderId}`;
+  }
+
+  /** Optional direct access to a real directory; never granted implicitly. */
+  private async hasAllFilesAccess(): Promise<boolean> {
+    if (this.platform !== "android") return true;
+    return await this.invokeWithLogging<boolean>("syncpeer_android_has_all_files_access");
+  }
+
+  private async requestAllFilesAccess(): Promise<boolean> {
+    if (this.platform !== "android") return true;
+    await this.invokeWithLogging<boolean>("syncpeer_android_request_all_files_access");
+    return await this.hasAllFilesAccess();
+  }
+
+  private async registerNativeFolderDirect(path: string): Promise<string> {
+    if (!path.trim()) throw new Error("Choose an absolute directory path.");
+    const folderId = await this.invokeWithLogging<string>("syncpeer_android_register_native_direct_folder",
+      { path });
+    return `${NATIVE_ROOT_PREFIX}${folderId}`;
+  }
+
+  private async forgetNativeFolder(nativeRootId: string): Promise<void> {
+    await this.invokeWithLogging("syncpeer_native_folder_root", {
+      request: { action: "forget", folderId: nativeRootIdOf(nativeRootId) },
+    });
+  }
+
   private async checkLocalStorage(): Promise<{ recoveredPreviousInstallationData: boolean } | null> {
     if (detectRuntimeEnvironment() !== "tauri") return null;
     return this.invokeWithLogging("syncpeer_local_storage_check");
@@ -1129,6 +1176,14 @@ class TauriAdapters {
       connectDocumentFolder: documents.connectFolder,
       disconnectDocumentFolder: documents.disconnectFolder,
       syncDocumentFolders: documents.syncFolders,
+      nativeFolderMode: this.platform === "android" ? "picker" as const : "path" as const,
+      registerNativeFolder: (path?: string) => this.registerNativeFolder(path),
+      directFolderAccess: this.platform === "android" ? {
+        has: () => this.hasAllFilesAccess(),
+        request: () => this.requestAllFilesAccess(),
+        register: (path: string) => this.registerNativeFolderDirect(path),
+      } : undefined,
+      forgetNativeFolder: (nativeRootId: string) => this.forgetNativeFolder(nativeRootId),
       folderCredentials: this.folderCredentials(),
       biometric: this.biometric(),
       checkLocalStorage: () => this.checkLocalStorage(),
@@ -1139,6 +1194,20 @@ class TauriAdapters {
     };
   }
 }
+
+/** Content roots chosen by the user carry this prefix; private replica ids never do. */
+const NATIVE_ROOT_PREFIX = "native:";
+
+const isNativeRootId = (storageId: string): boolean =>
+  storageId.startsWith(NATIVE_ROOT_PREFIX);
+
+const nativeRootIdOf = (storageId: string): string => storageId.slice(NATIVE_ROOT_PREFIX.length);
+
+const randomNativeRootId = (): string => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
+};
 
 export const createTauriAdapters = (
   options?: CreateTauriAdaptersOptions,

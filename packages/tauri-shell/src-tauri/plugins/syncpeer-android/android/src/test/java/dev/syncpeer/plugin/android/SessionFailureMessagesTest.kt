@@ -25,6 +25,23 @@ class SessionFailureMessagesTest {
       safeSessionError(IllegalStateException("unexpected transport failure")))
   }
 
+  @Test fun theOperationFailureWinsOverAStaleServiceStatus() {
+    // A wrong folder password must never be reported with a service-unavailable
+    // prefix left over from an earlier background-session state.
+    assertEquals("Encryption password does not match this folder.",
+      sessionFailureReason("The peer session is not connected. Try again.",
+        IllegalStateException("Encryption password does not match this folder.")))
+    assertEquals("The other device has not approved this device yet.",
+      sessionFailureReason("Peer is no longer connected",
+        IllegalStateException("waiting for approval of this client")))
+    // Only an unclassified failure falls back to the last known status reason.
+    assertEquals("The peer session is not connected. Try again.",
+      sessionFailureReason("The peer session is not connected. Try again.",
+        IllegalStateException("unexpected transport failure /secret/path")))
+    assertEquals(UNKNOWN_SESSION_FAILURE,
+      sessionFailureReason(null, IllegalStateException("unexpected transport failure")))
+  }
+
   @Test fun preservesOnlyPrefixedProviderReasons() {
     val prefixed = prefixedSessionFailure("The previous connection attempt was cancelled. Try again.")
     assertEquals("The previous connection attempt was cancelled. Try again.",

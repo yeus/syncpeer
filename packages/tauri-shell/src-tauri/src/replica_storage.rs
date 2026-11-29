@@ -420,7 +420,7 @@ impl ReplicaRoots {
         Ok(())
     }
 
-    fn initialize_replica(&mut self, id: u64) -> io::Result<()> {
+    fn initialize_replica(&mut self, id: u64, adopt_existing: bool) -> io::Result<()> {
         if self
             .guards
             .get(&id)
@@ -454,8 +454,11 @@ impl ReplicaRoots {
             // after .stfolder was created but before the random token was saved.
             let mut has_marker_directory = false;
             for entry in root.entries()? {
-                if app_private_profile && entry?.file_name() == ".stfolder" {
+                if entry?.file_name() == ".stfolder" {
                     has_marker_directory = true;
+                    continue;
+                }
+                if adopt_existing && !app_private_profile {
                     continue;
                 }
                 return Err(invalid("Replica initialization requires an empty folder"));
@@ -1018,6 +1021,9 @@ pub enum ReplicaStorageRequest {
     },
     InitializeReplica {
         root_id: u64,
+        /// Explicit, confirmed adoption of a user-selected directory that already
+        /// contains files. Never allowed for the app-private profile root.
+        adopt_existing: Option<bool>,
     },
     CheckHealth {
         root_id: u64,
@@ -1111,9 +1117,12 @@ pub fn dispatch(
             roots.release(root_id).map_err(|e| e.to_string())?;
             serde_json::Value::Null
         }
-        ReplicaStorageRequest::InitializeReplica { root_id } => {
+        ReplicaStorageRequest::InitializeReplica {
+            root_id,
+            adopt_existing,
+        } => {
             roots
-                .initialize_replica(root_id)
+                .initialize_replica(root_id, adopt_existing.unwrap_or(false))
                 .map_err(|e| e.to_string())?;
             serde_json::Value::Null
         }
@@ -1680,7 +1689,7 @@ mod tests {
         let id = roots
             .register_metadata(temp.path(), vec![".syncpeer-test-".into()])
             .unwrap();
-        roots.initialize_replica(id).unwrap();
+        roots.initialize_replica(id, false).unwrap();
         roots
             .metadata
             .get(&id)
@@ -1763,7 +1772,7 @@ mod tests {
         let id = roots
             .register_metadata(&profile, vec![".syncpeer-".into()])
             .unwrap();
-        roots.initialize_replica(id).unwrap();
+        roots.initialize_replica(id, false).unwrap();
         roots
             .metadata
             .get(&id)
@@ -1824,7 +1833,7 @@ mod tests {
         std::fs::create_dir_all(&profile).unwrap();
         let mut roots = ReplicaRoots::new(metadata.clone(), [7u8; 32]);
         let id = roots.register_metadata(&profile, vec![]).unwrap();
-        roots.initialize_replica(id).unwrap();
+        roots.initialize_replica(id, false).unwrap();
         roots
             .metadata
             .get(&id)
@@ -1861,7 +1870,7 @@ mod tests {
         std::fs::create_dir_all(profile.join(".stfolder")).unwrap();
         let mut roots = ReplicaRoots::new(metadata, [7u8; 32]);
         let id = roots.register_metadata(&profile, vec![]).unwrap();
-        roots.initialize_replica(id).unwrap();
+        roots.initialize_replica(id, false).unwrap();
         assert_eq!(
             std::fs::read(profile.join(PROFILE_MARKER_PATH))
                 .unwrap()
@@ -1871,14 +1880,35 @@ mod tests {
     }
 
     #[test]
+    fn user_folder_adoption_requires_the_explicit_confirmation() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("existing.txt"), b"user data").unwrap();
+        let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
+        let id = roots.register(folder.path()).unwrap();
+        // A directory full of unrelated files must never be taken over silently.
+        assert!(roots.initialize_replica(id, false).is_err());
+        assert!(!folder.path().join(".stfolder").exists());
+        assert_eq!(std::fs::read(folder.path().join("existing.txt")).unwrap(), b"user data");
+        roots.initialize_replica(id, true).unwrap();
+        assert!(folder.path().join(".stfolder").exists());
+        assert_eq!(std::fs::read(folder.path().join("existing.txt")).unwrap(), b"user data");
+        // The confirmed adoption is durable across a new handle.
+        roots.release(id).unwrap();
+        let reopened = roots.register(folder.path()).unwrap();
+        roots.initialize_replica(reopened, false).unwrap();
+        roots.check_health(reopened).unwrap();
+    }
+
+    #[test]
     fn replica_locks_exclude_other_handles_and_release_on_close() {
         let temp = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
         let first = roots.register(temp.path()).unwrap();
         let second = roots.register(temp.path()).unwrap();
-        roots.initialize_replica(first).unwrap();
-        roots.initialize_replica(second).unwrap();
+        roots.initialize_replica(first, false).unwrap();
+        roots.initialize_replica(second, false).unwrap();
         roots.acquire(first).unwrap();
         assert!(roots.acquire(first).is_err());
         let competing = roots.acquire(second).unwrap_err();
@@ -1899,11 +1929,11 @@ mod tests {
         let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
         let id = roots.register(&path).unwrap();
         assert!(roots.check_health(id).is_err());
-        roots.initialize_replica(id).unwrap();
+        roots.initialize_replica(id, false).unwrap();
         roots.check_health(id).unwrap();
         std::fs::remove_dir(path.join(".stfolder")).unwrap();
         assert!(roots.check_health(id).is_err());
-        assert!(roots.initialize_replica(id).is_err());
+        assert!(roots.initialize_replica(id, false).is_err());
         let writer = roots.begin(id, "file", 1).unwrap();
         roots.write(writer, 0, &[1]).unwrap();
         std::fs::rename(&path, temp.path().join("old")).unwrap();

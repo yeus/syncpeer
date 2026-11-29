@@ -27,6 +27,7 @@ import { syncServiceFileFavorites, createFavoriteSyncMemo, type FavoriteSyncProg
 import { executeServiceRemoteCommand } from "../../core/src/sync/serviceRemoteCommands.js";
 import { createServiceDownloadBridge } from "../../core/src/sync/serviceDownloadBridge.js";
 import { createServiceTransferJobs } from "../../core/src/sync/serviceTransferJobs.js";
+import { folderPolicyPauseReason, resolveFolderPolicy } from "../../core/src/sync/folderPolicy.js";
 import { createServiceTransferScheduler } from "../../core/src/sync/serviceTransferScheduler.js";
 import { createServiceUploadBridge } from "../../core/src/sync/serviceUploadBridge.js";
 import { decodeBase64, encodeBase64 } from "../../core/src/transfer/base64.js";
@@ -197,7 +198,21 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
           bytes: encodeBase64(bytes.subarray(start, start + 131072)) });
     },
   };
-  const openStorage = async (id: string) => createNativeFilesystem(native, String(await request({ method: "root", idValue: id })), binary);
+  // Native folders live in a persisted SAF tree. They use the same bounded
+  // streaming contract, only the byte transport differs (base64 over the port).
+  const safBinary = {
+    read: async (input: { rootId: number; path: string; offset: number; size: number }) =>
+      decodeBase64(await native({ operation: "readBase64", ...input }) as string, input.size),
+    write: async ({ writerId, offset, bytes }: { writerId: number; offset: number; bytes: Uint8Array }) => {
+      for (let start = 0; start < bytes.length; start += 131072)
+        await native({ operation: "writeBase64", writerId, offset: offset + start,
+          bytes: encodeBase64(bytes.subarray(start, start + 131072)) });
+    },
+  };
+  const openStorage = async (id: string) => {
+    const rootPath = String(await request({ method: "root", idValue: id }));
+    return createNativeFilesystem(native, rootPath, rootPath.startsWith("saf:") ? safBinary : binary);
+  };
   const secret = (operation: string, value?: string) => request({ method: "secret", operation, secret: value });
   let sessionConfigurationRevision = 0;
   const sessionConfigurationListeners = new Set<() => void>();
@@ -208,7 +223,22 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
   onBootstrapStage("profile-root");
   const profile = await openStorage("profile");
   onBootstrapStage("filesystem-create");
+  // The document runtime is created before the peer lifecycle exists; the session
+  // owner installs this resolver once it owns a connection.
+  const remoteDirectory: { resolve: ((folderId: string, path: string) =>
+    Promise<Array<{ name: string; type: "file" | "directory"; size: number; modifiedMs: number }>>) | null } =
+    { resolve: null };
+  const remoteFetch: { resolve: ((folderId: string, path: string, maxBytes: number) =>
+    Promise<Uint8Array>) | null } = { resolve: null };
   const documents = createDocumentFilesystem({ profileId: "documents", profile, openStorage,
+    remoteDirectory: async (folderId, path) => {
+      if (!remoteDirectory.resolve) throw new Error("Peer session is unavailable.");
+      return remoteDirectory.resolve(folderId, path);
+    },
+    fetchRemoteFile: async (folderId, path, maxBytes) => {
+      if (!remoteFetch.resolve) throw new Error("Peer session is unavailable.");
+      return remoteFetch.resolve(folderId, path, maxBytes);
+    },
     deviceCounterId: String(await request({ method: "counter" })),
     randomBytes: async size => new Uint8Array(await request({ method: "random", size }) as number[]),
     availableBytes: async () => Number(await request({ method: "availableBytes" })),
@@ -242,6 +272,14 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
     open: documents.open,
     size: documents.size,
     read: documents.read,
+    // Device-local settings feed per-folder transfer policy; no secrets leave core.
+    profileSettings: documents.profileSettings,
+    setRemoteDirectory: (resolver: NonNullable<typeof remoteDirectory.resolve>) => {
+      remoteDirectory.resolve = resolver;
+    },
+    setRemoteFetch: (resolver: NonNullable<typeof remoteFetch.resolve>) => {
+      remoteFetch.resolve = resolver;
+    },
     syncFavorites: (remoteFs: Parameters<typeof syncServiceFileFavorites>[1], excludeFolderIds: readonly string[],
       onProgress?: (progress: FavoriteSyncProgress) => void, shouldYield?: () => boolean) =>
       syncServiceFileFavorites(documents, remoteFs, { excludeFolderIds, onProgress, shouldYield, memo: favoriteMemo }),
@@ -303,6 +341,28 @@ class AndroidSessionRuntime {
     private readonly nativeRequest: AndroidRuntimeRequest,
   ) {
     this.lifecycle = this.createLifecycle();
+    // Browse-only folders list metadata from the live session; listing never downloads.
+    // A preview is fetched only when a file manager opens a remote-only file.
+    this.documents.setRemoteFetch(async (folderId, path, maxBytes) => {
+      const session = this.lifecycle.getSession();
+      if (!session || session.isClosed()) throw new Error("Peer session is unavailable.");
+      const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      const entry = (await session.remoteFs.readDir(folderId, parent))
+        .find(value => value.path === path && value.type === "file");
+      if (!entry) throw new Error("Remote file is unavailable.");
+      if (entry.size > maxBytes) throw new Error("File is too large to open without a local copy.");
+      return await session.remoteFs.readFileFully(folderId, path);
+    });
+    this.documents.setRemoteDirectory(async (folderId, path) => {
+      const session = this.lifecycle.getSession();
+      if (!session || session.isClosed()) throw new Error("Peer session is unavailable.");
+      return (await session.remoteFs.readDir(folderId, path)).map(entry => ({
+        name: entry.name,
+        type: entry.type === "directory" ? "directory" as const : "file" as const,
+        size: entry.size,
+        modifiedMs: entry.modifiedMs,
+      }));
+    });
     this.transferJobs = createServiceTransferJobs({
       documents: this.documents,
       remoteFs: () => this.lifecycle.getSession()?.remoteFs ?? null,
@@ -319,6 +379,19 @@ class AndroidSessionRuntime {
           .catch(() => undefined);
       },
       progress: async value => { await this.nativeRequest({ operation: "transferJobProgress", ...value }); },
+      // A global pause stops the session itself, so an admitted job only still
+      // needs the effective policy of its own folder.
+      defer: async job => {
+        try {
+          const [settings, state] = await Promise.all([
+            this.documents.profileSettings(),
+            this.nativeRequest({ operation: "policyState" }) as Promise<{
+              available: boolean; metered: boolean; charging: boolean }>,
+          ]);
+          return folderPolicyPauseReason(resolveFolderPolicy(settings, job.folderId),
+            { available: state.available, metered: state.metered, charging: state.charging });
+        } catch { return null; }
+      },
     });
   }
 

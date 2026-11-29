@@ -7,7 +7,8 @@
   import PasswordInput from "./components/PasswordInput.svelte";
   let { folderId, folderLabel, encrypted, locked = true, passwordDraft, passwordSaved, passwordError, actionError,
     managedStorage, onBack, onOpenGeneralSettings, onUpdatePassword, onSavePassword, onClearPassword,
-    onImport, peerId, onMigrate, onRelease, onSettingsSaved, command }: {
+    onImport, peerId, onMigrate, onRelease, onSettingsSaved, command,
+    nativeFolderMode, chooseNativeFolder, onMigrateBackend }: {
     folderId: string;
     folderLabel: string;
     locked?: boolean;
@@ -25,6 +26,10 @@
     onImport: (peerId: string, folderId: string, password: string) => Promise<void>;
     peerId: string;
     onMigrate: (folderId: string, target: "encrypted" | "plaintext") => Promise<void>;
+    nativeFolderMode?: "picker" | "path";
+    chooseNativeFolder?: (path?: string) => Promise<string>;
+    onMigrateBackend: (folderId: string, target:
+      { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string }) => Promise<void>;
     onRelease: (folderId: string, mode: "safe" | "dangerous", confirmedText: string) => Promise<void>;
     onSettingsSaved: (settings: SyncpeerProfileSettings) => void;
     command: <T>(request: Record<string, unknown>) => Promise<T>;
@@ -43,6 +48,10 @@
   let releaseHistory = $state<Array<{ kind: "safe"; proposal: { folderId: string } } |
     { kind: "dangerous"; exception: { folderId: string; guaranteeBroken: true } }>>([]);
   let patternDraft = $state("");
+  let nativeDirectory = $state("");
+  let bulkLoss = $state<{ missing: number; known: number; blocked: boolean } | null>(null);
+  let migration = $state<{ phase: string; from: { storageBackend: string }; to: { storageBackend: string } } | null>(null);
+  let migrationNotice = $state("");
   let importPassword = $state(""), importApproved = $state(false);
   let folder = $derived(status?.folders.find(value => value.id === folderId));
   let showPassword = $state(false);
@@ -137,6 +146,70 @@
     finally { migrating = ""; }
   }
 
+  async function refreshMigration(folderId: string) {
+    try { migration = await command<typeof migration>({ operation: "folderMigrationStatus", id: folderId }); }
+    catch { migration = null; }
+  }
+
+  async function finishMigration(folderId: string) {
+    if (!migration) return;
+    const previous = migration.from.storageBackend === "native" ? "the previous directory" : "the previous encrypted copy";
+    if (!window.confirm(`Finish this storage switch? ${migration.from.storageBackend === "native"
+      ? "Your files stay in the previous directory; remove it yourself." : "Syncpeer removes its previous encrypted copy; archived versions are kept."}`)) return;
+    busy = true; error = "";
+    try {
+      const outcome = await command<{ kind: string; message: string }>(
+        { operation: "finalizeFolderMigration", id: folderId, confirm: true });
+      migrationNotice = outcome.message || `Finished ${previous}.`;
+      await refreshMigration(folderId);
+      await refresh();
+    } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+    finally { busy = false; }
+  }
+
+  async function moveStorage(folderId: string, target: "virtual" | "native") {
+    if (!window.confirm(target === "native"
+      ? "Copy this folder's files into a local directory and switch to it? The current storage is kept until you clean it up."
+      : "Copy this folder's files into encrypted storage and switch to it? The current directory is kept until you clean it up.")) return;
+    busy = true; error = "";
+    try {
+      if (target === "virtual") {
+        await onMigrateBackend(folderId, { storageBackend: "virtual" });
+      } else {
+        const path = nativeDirectory.trim();
+        if (nativeFolderMode === "path" && !path) throw new Error("Choose a directory for this folder.");
+        const nativeRootId = await chooseNativeFolder?.(nativeFolderMode === "path" ? path : undefined);
+        if (!nativeRootId) throw new Error("No directory was selected.");
+        await onMigrateBackend(folderId, { storageBackend: "native", nativeRootId });
+        nativeDirectory = "";
+      }
+      await refresh();
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    } finally { busy = false; }
+  }
+
+  async function checkMissingFiles(folderId: string) {
+    busy = true; error = "";
+    try { bulkLoss = await command<{ missing: number; known: number; blocked: boolean }>(
+      { operation: "nativeBulkLossPreview", id: folderId }); }
+    catch (failure) { bulkLoss = null; error = failure instanceof Error ? failure.message : String(failure); }
+    finally { busy = false; }
+  }
+
+  async function confirmMissingFiles(folderId: string) {
+    if (!bulkLoss?.blocked) return;
+    if (!window.confirm(`Record ${bulkLoss.missing} missing file(s) as deletions in this folder?`)) return;
+    busy = true; error = "";
+    try {
+      await command({ operation: "confirmNativeBulkLoss", id: folderId });
+      bulkLoss = await command<{ missing: number; known: number; blocked: boolean }>(
+        { operation: "nativeBulkLossPreview", id: folderId });
+      await refresh();
+    } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+    finally { busy = false; }
+  }
+
   async function releaseLocalCopy(folderId: string, mode: "safe" | "dangerous") {
     const confirmedText = unsafeReleaseText;
     if (mode === "dangerous" && confirmedText !== "RELEASE LOCAL COPY") return;
@@ -159,12 +232,32 @@
   };
   const savePatterns = (folderId: string) => updateFolder(folderId, folder => ({ ...folder,
     ignorePatterns: (patternDraft).split("\n").map(value => value.trim()).filter(Boolean) }));
+  const folderOverride = (folderId: string) =>
+    settings?.folders[folderId] ?? defaultFolderSettings();
+  // "Inherit" removes the key entirely; an explicit false is a real override.
+  const saveMeteredOverride = (folderId: string, value: string) =>
+    updateFolder(folderId, folder => {
+      const next = { ...folder };
+      delete next.allowMetered;
+      if (value !== "inherit") next.allowMetered = value === "allow";
+      return next;
+    });
+  const saveChargingOverride = (folderId: string, value: string) =>
+    updateFolder(folderId, folder => {
+      const next = { ...folder };
+      delete next.requireCharging;
+      if (value !== "inherit") next.requireCharging = value === "require";
+      return next;
+    });
   const removeExclusion = (folderId: string, path: string, kind: "folder" | "file") =>
     updateFolder(folderId, folder => ({ ...folder, exclusions: folder.exclusions.filter(item =>
       item.path !== path || item.kind !== kind) }));
 
   onMount(() => {
-    if (managedStorage) void refresh().catch(() => { error = "Folder settings are unavailable."; });
+    if (managedStorage) {
+      void refresh().catch(() => { error = "Folder settings are unavailable."; });
+      void refreshMigration(folderId);
+    }
   });
 </script>
 <main class="panel settings-page" data-testid="folder-settings-page" data-folder-id={folderId}>
@@ -307,6 +400,58 @@
             oninput={event => { patternDraft = event.currentTarget.value; }}></textarea>
         </label>
         <button disabled={busy} onclick={() => savePatterns(folderId)}>Save ignore patterns</button>
+        <fieldset>
+          <legend>File storage</legend>
+          <p>Current: {folder.storageBackend === "native" ? "a local directory" : "encrypted Syncpeer storage"}.</p>
+          {#if folder.storageBackend === "native"}
+            <button disabled={busy} onclick={() => void moveStorage(folder.id, "virtual")}>Move to encrypted storage</button>
+          {:else if nativeFolderMode === "path"}
+            <label>Keep files in a local directory
+              <input bind:value={nativeDirectory} placeholder="Absolute path" />
+            </label>
+            <button disabled={busy} onclick={() => void moveStorage(folder.id, "native")}>Move to a local directory</button>
+          {:else if nativeFolderMode === "picker"}
+            <button disabled={busy} onclick={() => void moveStorage(folder.id, "native")}>Move to a local directory</button>
+          {/if}
+          <p>The previous storage is kept after a switch; remove it only once the new location is verified.</p>
+          {#if migration?.phase === "committed"}
+            <p>A previous storage copy is still retained after the switch.</p>
+            <button disabled={busy} onclick={() => void finishMigration(folder.id)}>Finish the storage migration</button>
+            {#if migrationNotice}<p>{migrationNotice}</p>{/if}
+          {/if}
+          {#if folder.storageBackend === "native"}
+            <button disabled={busy} onclick={() => void checkMissingFiles(folder.id)}>Check for files missing outside Syncpeer</button>
+            {#if bulkLoss}
+              <p>{bulkLoss.missing} of {bulkLoss.known} known file(s) are missing from the directory.</p>
+              {#if bulkLoss.blocked}
+                <p>Syncpeer refuses to record this as a deletion without confirmation.</p>
+                <button disabled={busy} onclick={() => void confirmMissingFiles(folder.id)}>Confirm the deletion</button>
+              {/if}
+            {/if}
+          {/if}
+        </fieldset>
+        <fieldset>
+          <legend>Network and power for this folder</legend>
+          <label>Metered networks
+            <select value={folderOverride(folderId).allowMetered === undefined ? "inherit"
+              : folderOverride(folderId).allowMetered ? "allow" : "block"}
+              onchange={event => saveMeteredOverride(folderId, event.currentTarget.value)}>
+              <option value="inherit">Inherit the general setting</option>
+              <option value="allow">Allow metered networks</option>
+              <option value="block">Wait for an unmetered network</option>
+            </select>
+          </label>
+          <label>External power
+            <select value={folderOverride(folderId).requireCharging === undefined ? "inherit"
+              : folderOverride(folderId).requireCharging ? "require" : "optional"}
+              onchange={event => saveChargingOverride(folderId, event.currentTarget.value)}>
+              <option value="inherit">Inherit the general setting</option>
+              <option value="require">Only while charging</option>
+              <option value="optional">No charging requirement</option>
+            </select>
+          </label>
+          <p>A global pause and this folder's own pause always win over these choices.</p>
+        </fieldset>
         {#if folderSettings.exclusions.length}
           <p>Explicitly ignored paths:</p>
           <ul>{#each folderSettings.exclusions as exclusion (`${exclusion.kind}:${exclusion.path}`)}

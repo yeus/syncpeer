@@ -1478,3 +1478,45 @@ test("diagnostic text redacts candidate addresses, paths and long identifiers", 
     "[redacted] closed; [redacted] timed out; [redacted] refused; saved to [path]; device [redacted]",
   );
 });
+
+test("a stale opening is closed instead of resolving a newer generation", async () => {
+  const first = deferred<ReturnType<typeof session>>();
+  let opened = 0;
+  const lifecycle = createConnectionLifecycle<string>({
+    keyFor: peer => peer,
+    open: async () => { opened += 1; return opened === 1 ? await first.promise : session(); },
+  });
+  const stale = session();
+  const connecting = lifecycle.connect("synthetic-peer");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  // The user cancels and reconnects before the first handshake completes.
+  await lifecycle.disconnect();
+  const current = await lifecycle.connect("synthetic-peer");
+  first.resolve(stale);
+  // The cancelled attempt may resolve with the live same-key session, but its
+  // own socket must never be adopted.
+  const settled = await connecting.then(value => value, () => undefined);
+  assert.ok(settled === undefined || settled === current);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(stale.isClosed(), true, "a late stale socket is closed, never adopted");
+  assert.equal(lifecycle.getSession(), current);
+  assert.equal(current.isClosed(), false);
+  assert.equal(lifecycle.getState().phase, "connected");
+  await lifecycle.disconnect();
+});
+
+test("one successful connect emits exactly one connecting and connected transition", async () => {
+  const lifecycle = createConnectionLifecycle<string>({
+    keyFor: peer => peer,
+    open: async () => session(),
+  });
+  const phases: string[] = [];
+  lifecycle.subscribe(state => phases.push(state.phase));
+  await lifecycle.connect("synthetic-peer");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(phases.filter(phase => phase === "connecting").length, 1);
+  assert.equal(phases.filter(phase => phase === "connected").length, 1,
+    "duplicate connection transitions are suppressed");
+  await lifecycle.disconnect();
+  assert.equal(phases.filter(phase => phase === "idle" || phase === "closed").at(-1), "idle");
+});

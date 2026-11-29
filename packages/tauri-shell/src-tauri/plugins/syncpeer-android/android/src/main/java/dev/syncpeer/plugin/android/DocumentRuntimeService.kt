@@ -249,18 +249,40 @@ class DocumentRuntimeService : Service() {
           const message = error && typeof error.message === "string" ? error.message : "";
           // Never transmit arbitrary document/vault error messages across
           // isolated JS. Recognize only this fixed safety refusal.
+          // Only fixed categories cross the isolate; the message itself never does.
           const category = message === "Local profile already exists; recovery cannot replace it."
             ? "local-profile-exists"
-            : message.includes("Document storage operation failed")
-              ? "storage-request"
-              : message.includes("Existing metadata requires") ? "protected-metadata-key"
-              : message.includes("Remembered credential key is missing") ? "keystore-key-missing"
-              : message.includes("Document vault is locked") ? "vault-locked"
-              : "other";
+            : message.includes("Document storage operation failed") ? "storage-request"
+            : message.includes("Existing metadata requires") ? "protected-metadata-key"
+            : message.includes("Remembered credential key is missing") ? "keystore-key-missing"
+            : message.includes("Document vault is locked") ||
+              message.includes("Credential vault is locked") ? "vault-locked"
+            : message.includes("folder is not open") ? "folder-not-open"
+            : message.includes("Folder credentials are unavailable") ? "folder-credentials"
+            : message.includes("Document folder is unavailable") ? "folder-unavailable"
+            : message.includes("Folder storage is not open") ? "folder-not-open"
+            : message.includes("Custom key") ? "other"
+            : message.includes("Replica file is unavailable") ? "replica-unavailable"
+            : message.includes("Document is unavailable") ? "document-unavailable"
+            : message.includes("Document is stale") ? "stale"
+            : message.includes("available remotely only") ? "remote-only"
+            : message.includes("Invalid document ID") ? "invalid-document-id"
+            : message.includes("Too many open documents") ? "too-many-open"
+            : message.includes("permission") || message.includes("Selected folder is unavailable")
+              ? "permission"
+            : "other";
+          // A stable non-crypto fingerprint lets a developer match the failure to
+          // a known app message without ever storing the message itself.
+          let hash = 2166136261;
+          for (let index = 0; index < message.length; index++) {
+            hash ^= message.charCodeAt(index); hash = (hash * 16777619) >>> 0;
+          }
           return JSON.stringify({__documentFailure: {
             stage: allowedStages.includes(stage) ? stage : "unknown",
             type: allowedTypes.includes(type) ? type : "Other",
             category,
+            messageHash: hash.toString(16).padStart(8, "0"),
+            messageLength: message.length,
           }});
         }
       """.trimIndent(), input.toString().toByteArray(Charsets.UTF_8),
@@ -278,18 +300,27 @@ class DocumentRuntimeService : Service() {
             "URIError", "DOMException", "NotAllowedError", "OperationError") } ?: "Other"
           val category = failure.optString("category").takeIf { it in setOf(
             "storage-request", "protected-metadata-key", "keystore-key-missing",
-            "vault-locked", "local-profile-exists", "other") } ?: "other"
+            "vault-locked", "local-profile-exists", "folder-not-open", "folder-credentials",
+            "replica-unavailable", "document-unavailable", "stale", "remote-only",
+            "invalid-document-id", "too-many-open", "permission", "other") } ?: "other"
           DiagnosticLogJournal.recordNative(applicationContext, "native.document.command_failed",
             "error", JSONObject().put("operation",
               input.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other")
               .put("stage", stage).put("errorType", type).put("category", category))
+          val messageHash = failure.optString("messageHash").takeIf { it.matches(Regex("[0-9a-f]{8}")) }
+          val messageLength = failure.optInt("messageLength", -1).coerceIn(0, 4096)
+          val safeOperation = input.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other"
           if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
-            Log.w("SyncpeerRuntime", "document command failed: stage=$stage category=$category type=$type")
+            Log.w("SyncpeerRuntime", "document command failed: operation=$safeOperation stage=$stage " +
+              "category=$category type=$type hash=$messageHash length=$messageLength")
           // The only distinguished user-facing error is the fixed refusal of
           // a destructive backup import. No JS exception string crosses here.
           if (category == "local-profile-exists" &&
               input.optString("operation") == "restoreRecoveryBackup")
             throw IllegalStateException(DOCUMENT_RECOVERY_LOCAL_PROFILE_EXISTS_CODE)
+          // A fixed code lets the provider and the plugin show a precise sentence
+          // without ever forwarding a JS exception message.
+          if (category != "other") throw IllegalStateException(DOCUMENT_FAILURE_CODE_PREFIX + category)
           throw IllegalStateException("Document runtime evaluation failed.")
         }
         val timing = reply.optJSONObject("__documentTimings")
@@ -791,21 +822,17 @@ class DocumentRuntimeService : Service() {
 
   private fun backgroundPauseReason(input: JSONObject, networkCapabilities: NetworkCapabilities? = null): String? {
     val options = input.optJSONObject("options") ?: input
-    val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    val network = manager?.activeNetwork
-    val capabilities = networkCapabilities ?: network?.let(manager::getNetworkCapabilities)
-    val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val state = PolicyState.read(this)
     return BackgroundSessionPolicy.pauseReason(
-      networkAvailable = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
-      networkMetered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true ||
-        capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true,
-      powerSave = power?.isPowerSaveMode == true,
-      deviceIdle = power?.isDeviceIdleMode == true,
+      networkAvailable = state.available,
+      networkMetered = state.metered,
+      powerSave = state.powerSave,
+      deviceIdle = state.deviceIdle,
       allowMetered = options.optBoolean("allowMetered", false),
       allowPowerSave = options.optBoolean("allowPowerSave", false),
       allowDeviceIdle = options.optBoolean("allowDeviceIdle", false),
       requireCharging = options.optBoolean("requireCharging", false),
-      charging = (getSystemService(Context.BATTERY_SERVICE) as? BatteryManager)?.isCharging == true,
+      charging = state.charging,
     )
   }
 
@@ -1613,7 +1640,7 @@ class DocumentRuntimeService : Service() {
     }
     catch (error: Exception) {
       val method = request.optString("method").takeIf {
-        it in setOf("storage", "secret", "random", "root", "counter", "availableBytes")
+        it in setOf("storage", "secret", "random", "root", "counter", "availableBytes", "policyState")
       } ?: "unknown"
       val operation = if (method == "storage")
         request.optJSONObject("input")?.optString("operation") else request.optString("operation")

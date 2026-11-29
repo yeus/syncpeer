@@ -82,10 +82,58 @@ export const runKeepassAcceptance = async ({
       runAdb(["shell", "input", "swipe", String(x), String(bottom - margin),
         String(x), String(top + margin), "400"]);
     });
-    runAdb(["shell", "input", "text", keepassPassword]);
-    // Hide the keyboard without navigating away from the unlocked database.
-    await find([resource("pass_ok")], "unlock database");
-    await find([resource("fabAddNew"), resource("fabAddNewEntry"), title("initial-fixture")], "database unlocked", false);
+    // A single `input text` burst on a software emulator intermittently drops
+    // characters, which looks like a rejected password even though the provider
+    // served the database correctly. Type slowly, reveal the field, and verify
+    // the exact text before tapping Unlock.
+    const revealedPassword = async () => {
+      const nodes = (await hierarchy()).match(/<node\b[^>]*>/g) ?? [];
+      const field = nodes.find(node => resource("password_edit")(node) &&
+        node.includes('class="android.widget.EditText"'));
+      if (!field || field.includes('password="true"')) return null;
+      const match = field.match(/text="([^"]*)"/);
+      return match ? match[1] : "";
+    };
+    let entered = null;
+    for (let attempt = 0; attempt < 3 && entered !== keepassPassword; attempt++) {
+      runAdb(["shell", "input", "keycombination", "113", "29"]);
+      runAdb(["shell", "input", "keyevent", "67"]);
+      for (const character of keepassPassword) {
+        runAdb(["shell", "input", "text", character]);
+        await wait(40);
+      }
+      await wait(300);
+      await find([resource("toggle_password")], "reveal password");
+      entered = await revealedPassword();
+      if (entered !== keepassPassword) {
+        // Hide again before retrying so the reveal stays a verification step.
+        await find([resource("toggle_password")], "hide password");
+      }
+    }
+    if (entered !== keepassPassword) {
+      throw new Error(`KeePass password entry mismatch (${String(entered).length} of ${keepassPassword.length} characters).`);
+    }
+    // The soft keyboard can cover the bottom bar, so submit from the password
+    // field first; fall back to the Unlock button only when that did not work.
+    const waitUnlocked = (timeoutMs) => find(
+      [resource("fabAddNew"), resource("fabAddNewEntry"), title("initial-fixture")],
+      "database unlocked", false, timeoutMs).then(() => true, () => false);
+    runAdb(["shell", "input", "keyevent", "66"]);
+    // Unlocking derives the key and decrypts the database; that can take a while
+    // on a software emulator, so wait for the loading dialog to finish instead of
+    // tapping a second time.
+    if (!await waitUnlocked(120_000)) {
+      const nodes = (await hierarchy()).match(/<node\b[^>]*>/g) ?? [];
+      const busy = nodes.some(node => node.includes('text="Working…"') ||
+        node.includes('text="Loading database…"'));
+      if (busy) throw new Error("KeePass stayed in its database loading state.");
+      await find([resource("pass_ok")], "unlock database");
+      if (!await waitUnlocked(120_000)) {
+        const visible = [...(await hierarchy()).matchAll(/(?:text|resource-id|content-desc)="([^"]+)"/g)]
+          .map(match => match[1]).slice(0, 40);
+        throw new Error("KeePass did not open the database after unlocking; visible=" + JSON.stringify(visible));
+      }
+    }
   };
   const add = async (name) => {
     const node = await find([resource("fabAddNew"), resource("fabAddNewEntry")], "add entry");

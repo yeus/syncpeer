@@ -109,6 +109,21 @@ class BackgroundSessionArgs {
 }
 
 @InvokeArg
+class NativeFolderArgs {
+  var treeUri: String = ""
+}
+
+@InvokeArg
+class NativeFolderDirectArgs {
+  var path: String = ""
+}
+
+@InvokeArg
+class NativeFolderIdArgs {
+  var rootId: String = ""
+}
+
+@InvokeArg
 class SafPathArgs {
   var treeUri: String = ""
   var relativePath: String = ""
@@ -939,6 +954,64 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     finishDocumentReplacement(temp, parent.findFile(name), name,
       ".syncpeer-backup-${System.currentTimeMillis()}-${name}",
       { doc, newName -> doc.renameTo(newName) }, { doc -> doc.delete() })
+  }
+
+  @Command
+  fun registerNativeFolder(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(NativeFolderArgs::class.java)
+      invoke.resolveObject(SafNativeRoots.register(activity, args.treeUri))
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not register the selected folder.")
+    }
+  }
+
+  @Command
+  fun hasAllFilesAccess(invoke: Invoke) {
+    try {
+      invoke.resolveObject(SafNativeRoots.hasAllFilesAccess(activity))
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not read all-files access.")
+    }
+  }
+
+  @Command
+  fun requestAllFilesAccess(invoke: Invoke) {
+    try {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        invoke.resolveObject(SafNativeRoots.hasAllFilesAccess(activity))
+        return
+      }
+      val intent = Intent(
+        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+        Uri.parse("package:" + activity.packageName),
+      ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      activity.startActivity(intent)
+      invoke.resolveObject(true)
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not open all-files access settings.")
+    }
+  }
+
+  @Command
+  fun registerNativeDirectFolder(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(NativeFolderDirectArgs::class.java)
+      invoke.resolveObject(SafNativeRoots.registerDirect(activity, args.path))
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not register the selected folder.")
+    }
+  }
+
+  @Command
+  fun forgetNativeFolder(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(NativeFolderIdArgs::class.java)
+      SafNativeRoots.forget(activity, args.rootId)
+      invoke.resolve()
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not forget the selected folder.")
+    }
   }
 
   @Command

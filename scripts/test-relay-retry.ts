@@ -53,3 +53,15 @@ test("aborting a relay join retry stops before another session request", async (
   } }, { ...options, signal: stop.signal }), /cancelled/i);
   assert.equal(attempts, 1);
 });
+
+test("the relay retry budget is bounded even when every join fails", async () => {
+  let attempts = 0;
+  const startedAt = Date.now();
+  await assert.rejects(connectRelayWithRetry({ ...createNodeHostAdapter(), connectRelay: async () => {
+    attempts++;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    throw new Error("Relay join failed (2): already connected");
+  } }, { ...options, timeoutMs: 60 }), /budget exhausted|Relay join failed/);
+  assert.ok(attempts <= 3, "the retry cap holds inside the budget");
+  assert.ok(Date.now() - startedAt < 2_000, "a bounded relay attempt never runs for minutes");
+});

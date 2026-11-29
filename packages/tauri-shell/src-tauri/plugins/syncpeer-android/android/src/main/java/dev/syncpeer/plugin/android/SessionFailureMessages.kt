@@ -11,6 +11,19 @@ internal fun prefixedSessionFailureText(message: String?): String? {
   return value.removePrefix(SESSION_FAILURE_PREFIX).trim().takeIf { it.isNotEmpty() }
 }
 
+/**
+ * The specific failure of the operation wins over the last background-session
+ * reason. A stale "not connected" status must never prefix a wrong-password
+ * answer with a service-unavailable sentence.
+ */
+internal fun sessionFailureReason(statusReason: String?, error: Throwable): String {
+  val specific = safeSessionError(error)
+  if (specific != UNKNOWN_SESSION_FAILURE) return specific
+  return statusReason?.trim()?.takeIf { it.isNotEmpty() } ?: specific
+}
+
+internal const val UNKNOWN_SESSION_FAILURE = "Peer connection could not be established."
+
 /** Map a raw session error to a plain, user-safe reason. */
 internal fun safeSessionError(error: Throwable): String {
   val text = generateSequence(error as Throwable?) { it.cause }
@@ -35,6 +48,6 @@ internal fun safeSessionError(error: Throwable): String {
       .containsMatchIn(text) -> "The peer connection timed out. Try again."
     text.contains("No service-owned peer session", ignoreCase = true) ->
       "The peer session is not connected. Try again."
-    else -> "Peer connection could not be established."
+    else -> UNKNOWN_SESSION_FAILURE
   }
 }

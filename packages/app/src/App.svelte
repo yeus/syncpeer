@@ -181,7 +181,7 @@
     app.devices.peerDiscovery = observePeer(app.devices.peerDiscovery, id,
       { kind: "incoming", lastSeenAtMs: Date.now() });
   };
-  const { hostAdapter, platformAdapter, documentCommand, connectDocumentFolder, disconnectDocumentFolder, syncDocumentFolders, folderCredentials, biometric, checkLocalStorage, logFile } = createTauriAdapters({
+  const { hostAdapter, platformAdapter, documentCommand, connectDocumentFolder, disconnectDocumentFolder, syncDocumentFolders, folderCredentials, biometric, checkLocalStorage, logFile, registerNativeFolder, nativeFolderMode, directFolderAccess } = createTauriAdapters({
     onLog: entry => {
       pushClientLog(app, entry);
       if (entry.event !== "tauri.discovery.local.result") return;
@@ -1429,13 +1429,23 @@
       command={documentCommand} onImport={importPeerFolder}
       peerId={app.session.isConnected ? app.session.remoteDevice?.id ?? "" : ""}
       onRelease={(folderId, mode, confirmedText) => client.releaseLocalCopy(folderId, mode, confirmedText)}
-      onSettingsSaved={applyProfileSettings} onMigrate={migrateDocumentFolder} />
+      onSettingsSaved={applyProfileSettings} onMigrate={migrateDocumentFolder}
+      nativeFolderMode={nativeFolderMode} chooseNativeFolder={registerNativeFolder}
+    {directFolderAccess}
+      onMigrateBackend={async (folderId, target) => {
+        await documentCommand({ operation: "migrateFolderBackend", id: folderId, target });
+      }} />
   {/key}
 {:else if app.currentPage === "new-folder"}
   <NewFolderPage onBack={actions.closeNewFolder} onOpenGeneralSettings={actions.openGeneralSettings}
-    command={documentCommand} onCreate={async label => {
+    nativeFolderMode={nativeFolderMode} chooseNativeFolder={registerNativeFolder}
+    {directFolderAccess}
+    command={documentCommand}
+    onCreate={async (label, nativeRootId, confirmInitialMerge) => {
       const id = crypto.randomUUID();
-      await connectDocumentFolder({ id, label, createdLocally: true });
+      await connectDocumentFolder({ id, label, createdLocally: true,
+        ...(nativeRootId ? { storageBackend: "native" as const, nativeRootId } : {}),
+        ...(confirmInitialMerge ? { confirmInitialMerge: true } : {}) });
       app.favorites.items = await client.upsertFavorite({ key: `folder:${id}:`, folderId: id,
         path: "", name: label, kind: "folder" });
       app.localFolders = localDocumentFolders(await syncDocumentFolders([], {}));

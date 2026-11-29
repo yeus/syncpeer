@@ -366,6 +366,52 @@ impl<R: Runtime> SyncpeerAndroid<R> {
       .ok_or_else(|| crate::Error::InvalidResponse("missing treeUri from pickSafDirectory".into()))
   }
 
+  pub fn register_native_folder(&self, tree_uri: &str) -> crate::Result<String> {
+    let value = self.0.run_mobile_plugin::<serde_json::Value>(
+      "registerNativeFolder",
+      json!({ "treeUri": tree_uri }),
+    )?;
+    value
+      .as_str()
+      .map(|v| v.to_string())
+      .ok_or_else(|| crate::Error::InvalidResponse("missing root id from registerNativeFolder".into()))
+  }
+
+  pub fn has_all_files_access(&self) -> crate::Result<bool> {
+    self
+      .0
+      .run_mobile_plugin::<serde_json::Value>("hasAllFilesAccess", json!({}))
+      .map(|value| value.as_bool().unwrap_or(false))
+      .map_err(Into::into)
+  }
+
+  pub fn request_all_files_access(&self) -> crate::Result<bool> {
+    self
+      .0
+      .run_mobile_plugin::<serde_json::Value>("requestAllFilesAccess", json!({}))
+      .map(|value| value.as_bool().unwrap_or(false))
+      .map_err(Into::into)
+  }
+
+  pub fn register_native_direct_folder(&self, path: &str) -> crate::Result<String> {
+    let value = self.0.run_mobile_plugin::<serde_json::Value>(
+      "registerNativeDirectFolder",
+      json!({ "path": path }),
+    )?;
+    value
+      .as_str()
+      .map(|v| v.to_string())
+      .ok_or_else(|| crate::Error::InvalidResponse("missing root id from registerNativeDirectFolder".into()))
+  }
+
+  pub fn forget_native_folder(&self, root_id: &str) -> crate::Result<()> {
+    self
+      .0
+      .run_mobile_plugin::<serde_json::Value>("forgetNativeFolder", json!({ "rootId": root_id }))
+      .map(|_| ())
+      .map_err(Into::into)
+  }
+
   pub fn list_persisted_saf_tree_uris(&self) -> crate::Result<Vec<String>> {
     self
       .0

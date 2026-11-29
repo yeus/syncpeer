@@ -66,6 +66,26 @@ impl<R: Runtime> SyncpeerAndroid<R> {
     Err(crate::Error::UnsupportedPlatform("pick_saf_directory".into()))
   }
 
+  pub fn register_native_folder(&self, _tree_uri: &str) -> crate::Result<String> {
+    Err(crate::Error::UnsupportedPlatform("register_native_folder".into()))
+  }
+
+  pub fn has_all_files_access(&self) -> crate::Result<bool> {
+    Ok(true)
+  }
+
+  pub fn request_all_files_access(&self) -> crate::Result<bool> {
+    Ok(true)
+  }
+
+  pub fn register_native_direct_folder(&self, _path: &str) -> crate::Result<String> {
+    Err(crate::Error::UnsupportedPlatform("register_native_direct_folder".into()))
+  }
+
+  pub fn forget_native_folder(&self, _root_id: &str) -> crate::Result<()> {
+    Err(crate::Error::UnsupportedPlatform("forget_native_folder".into()))
+  }
+
   pub fn list_persisted_saf_tree_uris(&self) -> crate::Result<Vec<String>> {
     Err(crate::Error::UnsupportedPlatform(
       "list_persisted_saf_tree_uris".into(),

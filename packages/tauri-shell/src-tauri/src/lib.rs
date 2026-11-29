@@ -5,6 +5,7 @@ mod discovery;
 mod documents;
 mod local_discovery;
 mod metadata_sqlite;
+mod native_folders;
 mod native_cache_metadata;
 mod replica_storage;
 use discovery::{
@@ -86,6 +87,14 @@ struct RemoveFavoriteRequest {
 struct ProfileStorageRootRequest {
     profile_id: String,
     storage_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeFolderRootRequest {
+    action: String,
+    folder_id: String,
+    path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1383,6 +1392,30 @@ async fn syncpeer_profile_storage_root(
     root.to_str()
         .map(str::to_owned)
         .ok_or_else(|| "Encrypted profile storage path is unavailable.".into())
+}
+
+/// Resolve, register or forget a user-selected plaintext folder directory.
+/// Only the opaque mapping is persisted here; folder contents stay in place.
+#[tauri::command]
+async fn syncpeer_native_folder_root(
+    app: tauri::AppHandle,
+    request: NativeFolderRootRequest,
+) -> Result<String, String> {
+    let root = app_data_root(&app)?;
+    match request.action.as_str() {
+        "register" => {
+            let selection = request.path.ok_or("Selected folder path is required.")?;
+            native_folders::register(&root, &request.folder_id, &selection)
+                .map(|path| path.to_string_lossy().into_owned())
+        }
+        "resolve" => native_folders::resolve(&root, &request.folder_id)
+            .map(|path| path.to_string_lossy().into_owned()),
+        "forget" => {
+            native_folders::forget(&root, &request.folder_id)?;
+            Ok(String::new())
+        }
+        _ => Err("Unknown native folder action.".into()),
+    }
 }
 
 #[tauri::command]
@@ -4419,6 +4452,93 @@ async fn syncpeer_android_pick_saf_directory(app: tauri::AppHandle) -> Result<St
     }
 }
 
+/// Pick a SAF tree and persist it as a plaintext native folder root.
+/// Only the grant mapping is stored; folder contents stay in the user's tree.
+#[tauri::command]
+async fn syncpeer_android_pick_native_folder(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let plugin = app.syncpeer_android();
+        let tree_uri = plugin
+            .pick_saf_directory()
+            .map_err(|error| format!("Could not pick SAF directory: {error}"))?;
+        return plugin
+            .register_native_folder(&tree_uri)
+            .map_err(|error| format!("Could not register the selected folder: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("Android-only command.".to_string())
+    }
+}
+
+/// Optional direct all-files access. Nothing is granted implicitly; the caller
+/// must show the system screen and re-check the result.
+#[tauri::command]
+async fn syncpeer_android_has_all_files_access(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app.syncpeer_android().has_all_files_access()
+            .map_err(|error| format!("Could not read all-files access: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+async fn syncpeer_android_request_all_files_access(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app.syncpeer_android().request_all_files_access()
+            .map_err(|error| format!("Could not open all-files access settings: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+async fn syncpeer_android_register_native_direct_folder(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app.syncpeer_android().register_native_direct_folder(&path)
+            .map_err(|error| format!("Could not register the selected folder: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+        Err("Android-only command.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn syncpeer_android_forget_native_folder(
+    app: tauri::AppHandle,
+    root_id: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return app
+            .syncpeer_android()
+            .forget_native_folder(&root_id)
+            .map_err(|error| format!("Could not forget the selected folder: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, root_id);
+        Err("Android-only command.".to_string())
+    }
+}
+
 #[tauri::command]
 async fn syncpeer_android_list_persisted_saf_uris(
     app: tauri::AppHandle,
@@ -5239,6 +5359,7 @@ pub fn run() {
             syncpeer_upsert_favorite,
             syncpeer_remove_favorite,
             syncpeer_profile_storage_root,
+            syncpeer_native_folder_root,
             syncpeer_profile_available_bytes,
             syncpeer_cache_file,
             syncpeer_cache_begin_file,
@@ -5268,6 +5389,11 @@ pub fn run() {
             syncpeer_android_save_text_file,
             syncpeer_android_share_text_file,
             syncpeer_android_pick_saf_directory,
+            syncpeer_android_pick_native_folder,
+            syncpeer_android_has_all_files_access,
+            syncpeer_android_request_all_files_access,
+            syncpeer_android_register_native_direct_folder,
+            syncpeer_android_forget_native_folder,
             syncpeer_android_list_persisted_saf_uris,
             syncpeer_android_list_contacts,
             syncpeer_android_upsert_contact,

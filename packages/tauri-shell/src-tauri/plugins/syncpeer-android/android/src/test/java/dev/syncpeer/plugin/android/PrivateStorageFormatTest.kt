@@ -2,6 +2,7 @@ package dev.syncpeer.plugin.android
 
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -184,5 +185,45 @@ class DocumentFailureMessagesTest {
     assertEquals("Syncpeer's document service timed out. The current peer connection was not changed.",
       documentCommandFailureMessage(java.util.concurrent.ExecutionException(
         java.util.concurrent.TimeoutException("/private/credential"))))
+  }
+
+  @Test fun providerFailuresArePreciseAndNeverMentionPasswords() {
+    val locked = documentProviderFailureMessage(IllegalStateException("Document vault is locked."))
+    assertEquals("Syncpeer is locked. Open Syncpeer and unlock it to browse its documents.", locked)
+    assertFalse(locked.contains("password"))
+    assertEquals("Another Syncpeer operation is using this folder. Try again in a moment.",
+      documentProviderFailureMessage(IllegalStateException("Replica root is busy")))
+    assertEquals("Syncpeer cannot access this folder. Check its permissions.",
+      documentProviderFailureMessage(SecurityException("Permission denied")))
+    assertEquals("Syncpeer's document service is taking too long. Try again in a moment.",
+      documentProviderFailureMessage(java.util.concurrent.ExecutionException(
+        java.util.concurrent.TimeoutException("/private/credential"))))
+  }
+
+  @Test fun classifiedDocumentFailuresCrossTheBridgeAsFixedCodesOnly() {
+    for (code in listOf("vault-locked", "folder-not-open", "replica-unavailable", "stale", "remote-only")) {
+      val error = IllegalStateException(DOCUMENT_FAILURE_CODE_PREFIX + code)
+      assertEquals(documentCommandFailureMessage(error), documentProviderFailureMessage(error))
+      assertTrue(documentCommandFailureMessage(error).isNotBlank())
+    }
+    assertEquals("Syncpeer is still opening this folder. Try again in a moment.",
+      documentProviderFailureMessage(IllegalStateException(DOCUMENT_FAILURE_CODE_PREFIX + "folder-not-open")))
+    // Unknown or forged codes never become user text.
+    assertEquals("Syncpeer could not open this document. Reopen Syncpeer and try again.",
+      documentProviderFailureMessage(IllegalStateException(DOCUMENT_FAILURE_CODE_PREFIX + "../../etc")))
+    assertFalse(documentFailureCategoryOf(IllegalStateException("plain failure")) != null)
+  }
+
+  @Test fun providerPassesOnlyAppAuthoredRefusalsThrough() {
+    for (text in listOf(
+      "Document is stale. Update it in Syncpeer.",
+      "This file is available remotely only. Download it in Syncpeer to open it here.",
+      "Document is not available on this device.",
+    )) {
+      assertEquals(text, documentProviderFailureMessage(IllegalStateException(text)))
+    }
+    val generic = documentProviderFailureMessage(IllegalStateException("/storage/emulated/0/private/notes.txt"))
+    assertEquals("Syncpeer could not open this document. Reopen Syncpeer and try again.", generic)
+    assertFalse(generic.contains("storage"))
   }
 }

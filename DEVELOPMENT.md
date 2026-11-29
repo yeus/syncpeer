@@ -364,6 +364,17 @@ npm run android:emulator:modern
 npm run test:android:modern-smoke
 ```
 
+### Document runtime device smoke test
+
+`node scripts/android-native-folder-smoke.mjs` drives the real document runtime on a booted emulator or
+device over the WebView DevTools protocol. It checks the encrypted folder round trip, provider roots,
+restart persistence, and the exact content written. Set `SYNCPEER_ANDROID_SAF_FOLDER=1` to also open the
+system directory picker, register a persisted SAF tree, and verify a plaintext file round trip. The
+native part needs an interactive picker, so it is never enabled implicitly.
+
+Evidence lives on the device only; delete `device-smoke-*` folders or clear app data before treating a
+run as a fresh first-install acceptance.
+
 ### KeePass2Android SAF acceptance
 
 Run the dedicated real-peer gate with a disposable x86_64 Android 36 emulator,

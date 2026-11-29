@@ -7,7 +7,8 @@ export type NativeFilesystemRequest =
   | { operation: "register"; rootPath: string; metadataPrefixes: string[] }
   | { operation: "release"; rootId: number }
   | { operation: "backupMetadata"; rootId: number }
-  | { operation: "initializeReplica" | "checkHealth" | "acquire" | "unlock"; rootId: number }
+  | { operation: "initializeReplica"; rootId: number; adoptExisting?: boolean }
+  | { operation: "checkHealth" | "acquire" | "unlock"; rootId: number }
   | { operation: "list"; rootId: number; path: string }
   | { operation: "stat"; rootId: number; path: string }
   | { operation: "read"; rootId: number; path: string; offset: number; size: number }
@@ -107,7 +108,10 @@ export async function createNativeFilesystem(
       if (path) assertReplicaPath(path);
       return listDirectory(path);
     },
-    initializeReplica: async () => { await run({ operation: "initializeReplica", rootId }); },
+    initializeReplica: async (options?: { adoptExisting?: boolean }) => {
+      await run({ operation: "initializeReplica", rootId,
+        ...(options?.adoptExisting ? { adoptExisting: true } : {}) });
+    },
     checkHealth: async () => { await run({ operation: "checkHealth", rootId }); },
     withLock: <T>(operation: () => Promise<T>): Promise<T> => {
       if (closing) return Promise.reject(new Error("Native filesystem is closed."));

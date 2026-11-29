@@ -61,6 +61,8 @@ export const createServiceTransferJobs = (deps: {
   diagnostic?: (value: ServiceTransferDiagnostic) => void | Promise<void>;
   readStaged?: (stageId: string, size: number, offset: number, length: number) => Promise<Uint8Array>;
   runExclusive?: (work: () => Promise<void>) => Promise<void>;
+  /** Effective per-folder policy; a reason keeps the job queued instead of failing it. */
+  defer?: (job: ServiceTransferRequest) => Promise<string | null> | string | null;
 }) => {
   const tasks = new Map<string, Task>();
   const terminal = new Set<string>();
@@ -249,6 +251,13 @@ export const createServiceTransferJobs = (deps: {
           throw new Error("Authenticated transfer recipient mismatch.");
         }
         if (!remote) throw new Error("Peer session is unavailable.");
+        const deferred = await deps.defer?.(job);
+        if (deferred) {
+          // Policy is a state, not a failure: keep the journaled job pending so
+          // it resumes when the network or power condition changes.
+          publish(job, "queued", 0, 0, "network");
+          return;
+        }
         let transferredBytes = 0, totalBytes = 0;
         const report = (done: number, total: number) => {
           transferredBytes = done; totalBytes = total;

@@ -64,6 +64,56 @@ const writeJson = async (bytes: ReplicaByteStorage, key: Uint8Array,
   } finally { clear.fill(0); }
 };
 
+const MIGRATION_NAME = ".syncpeer-migration-record";
+
+export interface StoredMigrationRecord {
+  format: 1;
+  folderId: string;
+  from: { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string };
+  to: { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string };
+  phase: "copying" | "verifying" | "committed";
+  startedAtMs: number;
+  verifiedFiles: number;
+}
+
+const safeBinding = (value: unknown): StoredMigrationRecord["from"] => {
+  const binding = value as { storageBackend?: unknown; nativeRootId?: unknown };
+  if (binding?.storageBackend === "virtual") return { storageBackend: "virtual" };
+  if (binding?.storageBackend === "native" && typeof binding.nativeRootId === "string" &&
+    binding.nativeRootId.length > 0 && binding.nativeRootId.length <= 4096) {
+    return { storageBackend: "native", nativeRootId: binding.nativeRootId };
+  }
+  throw new Error("Invalid storage migration record.");
+};
+
+export const loadMigrationRecord = async (
+  bytes: ReplicaByteStorage,
+  key: Uint8Array,
+): Promise<StoredMigrationRecord | null> => {
+  const value = await readJson<StoredMigrationRecord | null>(bytes, key, MIGRATION_NAME, null);
+  if (value === null) return null;
+  if (value?.format !== 1 || typeof value.folderId !== "string" || !value.folderId ||
+    !["copying", "verifying", "committed"].includes(value.phase) ||
+    !Number.isSafeInteger(value.startedAtMs) || value.startedAtMs < 0 ||
+    !Number.isSafeInteger(value.verifiedFiles) || value.verifiedFiles < 0) {
+    throw new Error("Invalid storage migration record.");
+  }
+  return { format: 1, folderId: value.folderId, from: safeBinding(value.from), to: safeBinding(value.to),
+    phase: value.phase, startedAtMs: value.startedAtMs, verifiedFiles: value.verifiedFiles };
+};
+
+export const saveMigrationRecord = async (bytes: ReplicaByteStorage, args: {
+  folderKey: Uint8Array;
+  randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>;
+  record: StoredMigrationRecord;
+}) => writeJson(bytes, args.folderKey, args.randomBytes, MIGRATION_NAME, args.record);
+
+export const clearMigrationRecord = async (bytes: ReplicaByteStorage) => {
+  if (!await bytes.stat(MIGRATION_NAME)) return;
+  await bytes.remove(MIGRATION_NAME, false);
+  await bytes.flushChanges([MIGRATION_NAME]);
+};
+
 const catalog = async (bytes: ReplicaByteStorage, key: Uint8Array): Promise<DirectoryCatalog> => {
   const value = await readJson<DirectoryCatalog>(bytes, key, CATALOG_NAME, { format: 1, sources: {} });
   if (value?.format !== 1 || !value.sources || typeof value.sources !== "object") {

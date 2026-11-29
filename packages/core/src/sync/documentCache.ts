@@ -670,7 +670,8 @@ class DocumentCache {
     };
   }
 
-  private async connectFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean }) {
+  private async connectFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean;
+    storageBackend?: "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean }) {
     if (!this.options.enabled()) throw new Error("Document storage is unavailable.");
     if (this.migrating.has(folder.id) || this.active.get(folder.id)) {
       throw new Error("Wait for this folder’s transfers to finish before moving it.");
@@ -684,7 +685,8 @@ class DocumentCache {
     }
   }
 
-  private async migrateFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean }): Promise<void> {
+  private async migrateFolder(folder: { id: string; label: string; password?: string; createdLocally?: boolean;
+    storageBackend?: "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean }): Promise<void> {
     let registered = (await this.registrations()).find(value => value.id === folder.id);
     await this.request({ operation: "register", ...folder });
     if (registered?.downloads) return;

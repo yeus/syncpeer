@@ -5,8 +5,14 @@ import type { LocalReleaseRecord } from "./folderRetention.js";
 export interface FolderRegistration {
   id: string;
   label: string;
-  /** Host-owned opaque storage reference, not a password or a peer address. */
+  /** Host-owned opaque private storage reference, not a password or a peer address. */
   storageId: string;
+  /** Content backend. Absent keeps the encrypted virtual replica store. */
+  storageBackend?: "virtual" | "native";
+  /** Host-owned native directory root; native content lives here instead of the private store. */
+  nativeRootId?: string;
+  /** The user explicitly confirmed adopting files that were already in that directory. */
+  adopted?: boolean;
   /** Explicit opt-in: this service is the cache owner for this folder. */
   downloads?: boolean;
   /** Kept for remote browsing, but excluded from automatic local-copy attachment. */
@@ -27,23 +33,51 @@ export interface OpenedFolder {
 
 export const validateRegistrations = (values: FolderRegistration[]) => {
   if (!Array.isArray(values)) throw new Error("Invalid folder registrations.");
-  const ids = new Set<string>(), roots = new Set<string>();
+  const ids = new Set<string>(), roots = new Set<string>(), nativeRoots = new Set<string>();
   return values.map(value => {
     if (!value || [value.id, value.label, value.storageId].some(part => typeof part !== "string" || !part.trim() || part !== part.trim())) {
       throw new Error("Invalid folder registration.");
     }
     if (ids.has(value.id)) throw new Error("Folder is already registered.");
     if (roots.has(value.storageId)) throw new Error("Storage root is already registered.");
+    if (value.storageBackend !== undefined && value.storageBackend !== "virtual" && value.storageBackend !== "native") {
+      throw new Error("Invalid folder storage backend.");
+    }
+    const native = value.storageBackend === "native";
+    if (native !== (value.nativeRootId !== undefined) ||
+      native && (typeof value.nativeRootId !== "string" || !value.nativeRootId.trim() ||
+        value.nativeRootId !== value.nativeRootId.trim() || value.nativeRootId === value.storageId)) {
+      throw new Error("Invalid native folder root.");
+    }
+    if (native && nativeRoots.has(value.nativeRootId!)) throw new Error("Native folder root is already mapped.");
     ids.add(value.id); roots.add(value.storageId);
+    if (native) nativeRoots.add(value.nativeRootId!);
     if (value.downloads !== undefined && typeof value.downloads !== "boolean" ||
        value.browseOnly !== undefined && typeof value.browseOnly !== "boolean" ||
        value.createdLocally !== undefined && typeof value.createdLocally !== "boolean" ||
+       value.adopted !== undefined && typeof value.adopted !== "boolean" ||
       value.downloads && value.browseOnly) throw new Error("Invalid folder copy registration.");
     return { id: value.id, label: value.label, storageId: value.storageId,
+       ...(native ? { storageBackend: "native" as const, nativeRootId: value.nativeRootId } : {}),
+       ...(native && value.adopted === true ? { adopted: true } : {}),
        ...(value.downloads ? { downloads: true } : {}), ...(value.browseOnly ? { browseOnly: true } : {}),
        ...(value.createdLocally ? { createdLocally: true } : {}) };
   });
 };
+
+/** Copy-state changes never alter the folder identity, backend binding or origin. */
+const copyRegistration = (
+  folder: FolderRegistration,
+  copy: { downloads?: boolean; browseOnly?: boolean },
+): FolderRegistration => ({
+  id: folder.id, label: folder.label, storageId: folder.storageId,
+  ...(folder.storageBackend === "native"
+    ? { storageBackend: "native" as const, nativeRootId: folder.nativeRootId } : {}),
+  ...(folder.adopted === true ? { adopted: true } : {}),
+  ...(copy.downloads ? { downloads: true } : {}),
+  ...(copy.browseOnly ? { browseOnly: true } : {}),
+  ...(folder.createdLocally ? { createdLocally: true } : {}),
+});
 
 /** One lifecycle owner per profile; persistence and unlocking stay at host boundaries. */
 export function createFolderRegistry(dependencies: {
@@ -132,25 +166,20 @@ export function createFolderRegistry(dependencies: {
     open: (id: string) => enqueue(() => openEntry(id)),
     attachDownloads: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
-      const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, downloads: true,
-        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
+      const config = copyRegistration(entry.config, { downloads: true });
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
     }),
     detachDownloads: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
       if (!entry.config.downloads) return;
-      const config = { id: entry.config.id, label: entry.config.label, storageId: entry.config.storageId,
-        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
+      const config = copyRegistration(entry.config, {});
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
     }),
     markBrowseOnly: (id: string) => enqueue(async () => {
       const entry = requireEntry(id);
-      const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, browseOnly: true,
-        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
+      const config = copyRegistration(entry.config, { browseOnly: true });
       await dependencies.save([...entries.values()].map(value => value === entry ? config : value.config));
       entry.config = config; notify();
       await stopEntry(entry);
@@ -160,9 +189,7 @@ export function createFolderRegistry(dependencies: {
       if (!entry.config.downloads || !dependencies.commitRelease) {
         throw new Error("Local copy release is unavailable for this folder.");
       }
-      const config = { id: entry.config.id, label: entry.config.label,
-        storageId: entry.config.storageId, browseOnly: true,
-        ...(entry.config.createdLocally ? { createdLocally: true } : {}) };
+      const config = copyRegistration(entry.config, { browseOnly: true });
       await dependencies.commitRelease([...entries.values()].map(value => value === entry ? config : value.config), record);
       entry.config = config; notify();
       await stopEntry(entry);
@@ -177,6 +204,18 @@ export function createFolderRegistry(dependencies: {
       const opened = requireEntry(id).opened;
       if (!opened) throw new Error("Folder is not open.");
       await opened.replica.resume();
+    }),
+    /** Switch the content backend, persist it, then reopen; identity is unchanged. */
+    rebind: (id: string, binding: { storageBackend?: "native"; nativeRootId?: string }) => enqueue(async () => {
+      const entry = requireEntry(id);
+      await stopEntry(entry);
+      const configs = validateRegistrations([...entries.values()].map(value => value === entry
+        ? { ...value.config, storageBackend: binding.storageBackend, nativeRootId: binding.nativeRootId }
+        : value.config));
+      await dependencies.save(configs);
+      const next = configs.find(config => config.id === id)!;
+      entry.config = next; notify();
+      await openEntry(id);
     }),
     /** Forget configuration only; never delete local or remote data implicitly. */
     detach: (id: string) => enqueue(async () => {

@@ -15,7 +15,7 @@ const wait = async (predicate: () => boolean) => {
   throw new Error("Timed out observing service job.");
 };
 
-const fixture = () => {
+const fixture = (defer?: (job: { folderId: string }) => string | null) => {
   const events: string[] = [];
   const status: ServiceTransferProgress[] = [];
   const bytes = new Uint8Array([1, 2, 3]);
@@ -42,7 +42,8 @@ const fixture = () => {
       await sink.commit();
     },
   } as unknown as RemoteFs;
-  const executor = createServiceTransferJobs({ documents, remoteFs: () => remote, progress: p => { status.push(p); } });
+  const executor = createServiceTransferJobs({ documents, remoteFs: () => remote, progress: p => { status.push(p); },
+    ...(defer ? { defer } : {}) });
   return { events, status, documents, remote, executor };
 };
 
@@ -273,4 +274,34 @@ test("native durable transfer refuses a different authenticated peer despite ide
   await wait(() => status.some(p => p.phase === "failed"));
   assert.equal(touchedRemote, false);
   assert.equal(status.at(-1)?.reason, "other");
+});
+
+test("a folder policy defers queued transfers instead of failing them", async () => {
+  let reason: string | null = "Waiting for an unmetered network.";
+  const { executor, status, events } = fixture(() => reason);
+  assert.deepEqual(executor.start(job("abcdefab-0091")), { started: true });
+  await wait(() => status.some(item => item.id === "abcdefab-0091" && item.phase === "queued"));
+  assert.deepEqual(events, [], "A deferred transfer must not touch storage or the network");
+  assert.equal(status.at(-1)?.reason, "network");
+  reason = null;
+  assert.deepEqual(executor.start(job("abcdefab-0091")), { started: true });
+  await wait(() => status.some(item => item.id === "abcdefab-0091" && item.phase === "completed"));
+  assert.deepEqual(events, ["begin", "write:3", "commit"],
+    "The same journaled job completes once its folder policy allows it");
+});
+
+test("policy admission is per folder, so a restricted folder never blocks another", async () => {
+  const { documents, executor, status, events } = fixture(job =>
+    job.folderId === "restricted" ? "Waiting for external power." : null);
+  documents.status = (async () => ({ folders: [
+    { id: "restricted", browseOnly: false, downloads: true },
+    { id: "folder", browseOnly: false, downloads: true },
+  ] })) as never;
+  executor.start({ ...job("abcdefab-0101"), folderId: "restricted" });
+  executor.start(job("abcdefab-0102"));
+  await wait(() => status.some(item => item.id === "abcdefab-0102" && item.phase === "completed")
+    && status.some(item => item.id === "abcdefab-0101" && item.phase === "queued"));
+  assert.equal(status.filter(item => item.id === "abcdefab-0101").at(-1)?.reason, "network");
+  assert.deepEqual(events, ["begin", "write:3", "commit"],
+    "Only the admitted folder touches storage and the network");
 });

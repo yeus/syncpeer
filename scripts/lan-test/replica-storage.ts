@@ -44,9 +44,15 @@ export function memoryDocumentStorage() {
         }
         await sink.commit();
       } };
-    }, initializeReplica: async () => {
+    }, initializeReplica: async (options?: { adoptExisting?: boolean }) => {
+      // Production initialization is idempotent: a folder that already has its
+      // marker is only health-checked. Confirmed adoption of a user-selected
+      // directory is the only way existing content may stay.
       if (fixture.files.has(".stfolder")) return;
-      if (fixture.files.size) throw new Error("Replica initialization requires an empty folder");
+      if (!options?.adoptExisting &&
+        [...fixture.files.keys()].some(path => !path.startsWith(".syncpeer-"))) {
+        throw new Error("Replica initialization requires an empty folder");
+      }
       await fixture.storage.makeDirectory(".stfolder");
     }, checkHealth: async () => {}, close: async () => {},
       withLock: async <T>(fn: () => Promise<T>) => fn(),

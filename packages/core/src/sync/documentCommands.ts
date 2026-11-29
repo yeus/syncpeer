@@ -9,7 +9,7 @@ export const changesSessionConfiguration = (operation: unknown, path?: unknown):
     typeof path[1] === "string" && path[2] === "retention"
   ) && [
     "createVault", "createLocalVault", "upgradeToPersonalSpace", "unlock", "unlockRemembered", "lock", "restoreRecoveryBackup",
-    "register", "attachDownloads", "detachDownloads",
+    "register", "attachDownloads", "detachDownloads", "confirmNativeBulkLoss", "nativeBulkLossPreview",
     "savePersonalSpaceSetting", "resolvePersonalSpaceConflict", "appendPersonalSpaceChange",
     "importPairingTransfer", "revokeOwnedDevice", "recoverOwnedDevice",
     // Profile settings and favorites are device-local behavior; they do not
@@ -227,9 +227,34 @@ function registerDocument({ documents, command, text }: DocumentCommandContext) 
   if (command.createdLocally !== undefined && typeof command.createdLocally !== "boolean") {
     throw new Error("Invalid folder origin.");
   }
+  if (command.storageBackend !== undefined && command.storageBackend !== "virtual" && command.storageBackend !== "native") {
+    throw new Error("Invalid folder storage backend.");
+  }
+  if (command.confirmInitialMerge !== undefined && typeof command.confirmInitialMerge !== "boolean") {
+    throw new Error("Invalid native folder merge confirmation.");
+  }
+  if (command.browseOnly !== undefined && typeof command.browseOnly !== "boolean") {
+    throw new Error("Invalid folder copy registration.");
+  }
+  const native = command.storageBackend === "native";
   return documents.register({ id: text("id"), label: text("label"),
     ...(command.password === undefined ? {} : { password: text("password") }),
+    ...(native ? { storageBackend: "native" as const, nativeRootId: text("nativeRootId") } : {}),
+    ...(native && command.confirmInitialMerge === true ? { confirmInitialMerge: true } : {}),
+    ...(command.browseOnly === true ? { browseOnly: true } : {}),
     ...(command.createdLocally === true ? { createdLocally: true } : {}) });
+}
+
+function migrateFolderBackend({ documents, command, text }: DocumentCommandContext) {
+  const target = command.target as { storageBackend?: unknown; nativeRootId?: unknown } | undefined;
+  if (target?.storageBackend === "virtual") {
+    return documents.migrateFolderBackend(text("id"), { storageBackend: "virtual" });
+  }
+  if (target?.storageBackend === "native") {
+    return documents.migrateFolderBackend(text("id"), {
+      storageBackend: "native", nativeRootId: text("nativeRootId") });
+  }
+  throw new Error("Invalid storage migration target.");
 }
 
 function createDocument({ documents, command, text }: DocumentCommandContext) {
@@ -347,6 +372,12 @@ const commandHandlers: Record<string, CommandHandler> = {
   clearFavoriteRenames,
   saveFavoriteSyncEntries,
   attachDownloads: ({ documents, text }) => documents.attachDownloads(text("id")),
+  nativeBulkLossPreview: ({ documents, text }) => documents.nativeBulkLossPreview(text("id")),
+  folderMigrationStatus: ({ documents, text }) => documents.folderMigrationStatus(text("id")),
+  finalizeFolderMigration: ({ documents, text, command }) =>
+    documents.finalizeFolderMigration(text("id"), command.confirm === true),
+  confirmNativeBulkLoss: ({ documents, text }) => documents.confirmNativeBulkLoss(text("id")),
+  migrateFolderBackend,
   detachDownloads: ({ documents, text }) => documents.detachDownloads(text("id")),
   beginDownload,
   downloadRanges: ({ documents, integer }) => documents.downloadRanges(integer("handle")),
@@ -373,6 +404,8 @@ const commandHandlers: Record<string, CommandHandler> = {
   list: ({ documents, text }) => documents.list(text("id")),
   create: createDocument,
   grantStalePreview: ({ documents, text }) => documents.grantStalePreview(text("id")),
+  providerRoots: ({ documents }) => documents.providerRoots(),
+  providerIsChild: ({ documents, text }) => documents.providerIsChild(text("parentId"), text("childId")),
   providerStat: ({ documents, text }) => documents.providerStat(text("id")),
   providerList: ({ documents, text }) => documents.providerList(text("id")),
   providerOpen: ({ documents, text }) => documents.providerOpen(text("id"), text("mode")),

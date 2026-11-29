@@ -1103,3 +1103,636 @@ test("an existing vault keeps local favorites until its device writes a shared s
     "An explicit shared empty selection must still replace the legacy favorite");
   await documents.close();
 });
+
+test("native folders keep plaintext content in the chosen directory and metadata in the private store", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-folder-fixture", deviceCounterId: "11", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: {
+      isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; },
+    },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "journal", label: "Journal", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "journal-directory" });
+    const rootId = encodeDocumentId("journal", "");
+    const folderId = (await documents.create(rootId, "notes", true)).id;
+    const fileId = (await documents.create(folderId, "entry.txt", false)).id;
+    const bytes = new TextEncoder().encode("native entry");
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, bytes);
+    await documents.flush(handle);
+    await documents.release(handle);
+
+    const content = roots.get("journal-directory")!;
+    assert.deepEqual(content.files.get("notes/entry.txt")?.bytes, bytes,
+      "Native content must be a real file at its real relative path");
+    const privateStore = [...roots.entries()]
+      .find(([id]) => id !== "profile" && id !== "journal-directory")?.[1];
+    assert.ok(privateStore, "The folder keeps a private store for its history");
+    assert.ok(!privateStore!.files.has("notes/entry.txt"), "Native content must not be duplicated in the private store");
+    assert.ok(privateStore!.files.has(".syncpeer-replica-index"), "Causal history stays encrypted in the private store");
+
+    const reopened = await documents.open(fileId, "r");
+    assert.equal(new TextDecoder().decode(await documents.read(reopened, 0, bytes.length)), "native entry");
+    await documents.release(reopened);
+    assert.equal((await documents.status()).folders.find(folder => folder.id === "journal")?.storageBackend, "native");
+
+    await assert.rejects(
+      documents.register({ id: "journal", label: "Journal", storageBackend: "native", nativeRootId: "other-directory" }),
+      /storage backend requires migration/);
+    await documents.register({ id: "journal", label: "Journal", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "journal-directory" });
+    assert.equal(content.files.get("notes/entry.txt")?.bytes.length, bytes.length,
+      "Re-registering the same native root must not disturb its files");
+  } finally { await documents.close(); }
+});
+
+test("native folders reject local copy release because their files are the user's copy", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-release-fixture", deviceCounterId: "12", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "native", label: "Native", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "native-directory" });
+    await documents.attachDownloads("native");
+    await assert.rejects(documents.releaseLocalCopy("native", "dangerous", "RELEASE LOCAL COPY"),
+      /Native folders keep their files in the selected directory/);
+  } finally { await documents.close(); }
+});
+
+test("native folder adoption requires explicit initial-merge confirmation", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-merge-fixture", deviceCounterId: "13", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    const content = await openStorage("prefilled-directory");
+    await content.initializeReplica();
+    const sink = await content.createSink("existing.txt", 7);
+    await sink.write(0, new TextEncoder().encode("prefill")); await sink.commit();
+
+    await assert.rejects(documents.register({ id: "native", label: "Native", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "prefilled-directory" }),
+    /confirm merging them into this shared folder/);
+    assert.equal((await documents.status()).folders.length, 0,
+      "A refused adoption must not register the folder");
+
+    await documents.register({ id: "native", label: "Native", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "prefilled-directory", confirmInitialMerge: true });
+    const listed = await documents.providerList(encodeDocumentId("native", ""));
+    assert.deepEqual(listed.map(entry => entry.id), [encodeDocumentId("native", "existing.txt")],
+      "The confirmed merge adopts the existing file");
+    const read = await documents.open(encodeDocumentId("native", "existing.txt"), "r");
+    assert.equal(new TextDecoder().decode(await documents.read(read, 0, 7)), "prefill");
+    await documents.release(read);
+    assert.ok(roots.get("prefilled-directory")!.files.has("existing.txt"));
+  } finally { await documents.close(); }
+});
+
+test("confirming native bulk loss is one-shot, not a standing bypass", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-bulk-loss-fixture", deviceCounterId: "14", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "native", label: "Native", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "native-directory" });
+    const rootId = encodeDocumentId("native", "");
+    const names = Array.from({ length: 20 }, (_, index) => `f${String(index).padStart(2, "0")}.txt`);
+    for (const name of names) {
+      const id = (await documents.create(rootId, name, false)).id;
+      const handle = await documents.open(id, "w");
+      await documents.write(handle, 0, new TextEncoder().encode(name));
+      await documents.flush(handle);
+      await documents.release(handle);
+    }
+    const content = roots.get("native-directory")!;
+    for (const name of names.slice(0, 10)) content.files.delete(name);
+    await assert.rejects(documents.create(rootId, "probe", true), /confirm this deletion/,
+      "A ten-of-twenty loss must be refused");
+    await documents.confirmNativeBulkLoss("native");
+    assert.equal((await documents.providerList(rootId)).length, 10,
+      "The confirmed loss keeps exactly the surviving files; the refused create never happened");
+
+    for (const name of names.slice(10, 18)) content.files.delete(name);
+    await assert.rejects(documents.create(rootId, "probe2", true), /confirm this deletion/,
+      "A later loss needs a new confirmation instead of a standing bypass");
+    assert.equal((await documents.providerList(rootId)).length, 10,
+      "The second refusal must not have rewritten the index either");
+  } finally { await documents.close(); }
+});
+
+
+test("moving a folder to a local directory keeps identity, content and history", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-migration-fixture", deviceCounterId: "15", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    const folderId = (await documents.create(rootId, "journal", true)).id;
+    const fileId = (await documents.create(folderId, "entry.txt", false)).id;
+    const bytes = new TextEncoder().encode("migrated entry");
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, bytes);
+    await documents.flush(handle);
+    await documents.release(handle);
+    const listingBefore = (await documents.providerList(rootId)).map(entry => entry.id);
+    const privateStoreId = (await documents.status()).folders.find(folder => folder.id === "notes")!.storageId;
+
+    await documents.migrateFolderBackend("notes", { storageBackend: "native", nativeRootId: "notes-directory" });
+
+    const folder = (await documents.status()).folders.find(value => value.id === "notes")!;
+    assert.equal(folder.storageBackend, "native");
+    assert.equal(folder.nativeRootId, "notes-directory");
+    assert.equal(folder.storageId, privateStoreId, "The private store identity and its history stay in place");
+    assert.deepEqual((await documents.providerList(rootId)).map(entry => entry.id), listingBefore,
+      "Document IDs and paths are unchanged by the backend switch");
+    const content = roots.get("notes-directory")!;
+    assert.ok(content.files.has("journal/entry.txt"), "Content now lives as a real file in the directory");
+    const privateStore = roots.get(privateStoreId)!;
+    assert.ok(!privateStore.files.has("journal/entry.txt"),
+      "No encrypted duplicate of the content is left behind");
+    assert.ok(privateStore.files.has(".syncpeer-replica-index"), "Causal history stays in the private store");
+    const reopened = await documents.open(fileId, "r");
+    assert.equal(new TextDecoder().decode(await documents.read(reopened, 0, bytes.length)), "migrated entry");
+    await documents.release(reopened);
+  } finally { await documents.close(); }
+});
+
+test("moving a local-directory folder back to encrypted storage keeps identity and history", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "virtual-migration-fixture", deviceCounterId: "16", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "notes-directory" });
+    const rootId = encodeDocumentId("notes", "");
+    const fileId = (await documents.create(rootId, "entry.txt", false)).id;
+    const bytes = new TextEncoder().encode("round trip");
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, bytes);
+    await documents.flush(handle);
+    await documents.release(handle);
+
+    await documents.migrateFolderBackend("notes", { storageBackend: "virtual" });
+
+    const folder = (await documents.status()).folders.find(value => value.id === "notes")!;
+    assert.equal(folder.storageBackend, undefined, "The folder is back on the encrypted backend");
+    assert.equal(folder.nativeRootId, undefined);
+    assert.deepEqual((await documents.providerList(rootId)).map(entry => entry.id),
+      [encodeDocumentId("notes", "entry.txt")]);
+    assert.ok(roots.get("notes-directory")!.files.has("entry.txt"),
+      "The original directory is kept until explicit cleanup");
+    const privateStore = roots.get(folder.storageId)!;
+    assert.ok(!privateStore.files.has("entry.txt"),
+      "Encrypted content is stored under an encrypted name, not the plaintext path");
+    const reopened = await documents.open(fileId, "r");
+    assert.equal(new TextDecoder().decode(await documents.read(reopened, 0, bytes.length)), "round trip");
+    await documents.release(reopened);
+  } finally { await documents.close(); }
+});
+
+test("DocumentsProvider roots separate locally available files from remote-only entries", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  const remoteCalls: Array<{ folderId: string; path: string }> = [];
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "provider-roots-fixture", deviceCounterId: "17", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+    remoteDirectory: async (folderId, path) => {
+      remoteCalls.push({ folderId, path });
+      return folderId === "remote"
+        ? [{ name: "shared.txt", type: "file" as const, size: 12, modifiedMs: 5000 }] : [];
+    },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    await documents.register({ id: "remote", label: "Remote", browseOnly: true });
+
+    assert.deepEqual(documents.providerRoots().map(root => [root.rootId, root.documentId]),
+      [["syncpeer-local", "syncpeer-local-root"], ["syncpeer", "syncpeer-root"]]);
+    const allRoots = await documents.providerList("syncpeer-root");
+    assert.deepEqual(allRoots.map(entry => entry.id).sort(), ["notes/", "remote/"]);
+    assert.equal(allRoots.find(entry => entry.id === "notes/")?.available, true);
+    assert.equal(allRoots.find(entry => entry.id === "remote/")?.available, false,
+      "A folder without local content is not offered as local");
+    assert.deepEqual((await documents.providerList("syncpeer-local-root")).map(entry => entry.id),
+      ["local/notes/"], "The Local root only lists folders with local content");
+
+    const remoteList = await documents.providerList("remote/");
+    assert.deepEqual(remoteList.map(entry => [entry.id, entry.available]), [["remote/shared.txt", false]]);
+    assert.deepEqual(remoteCalls, [{ folderId: "remote", path: "" }],
+      "Remote listing asks for metadata only and never for content");
+    assert.deepEqual(await documents.providerStat("remote/shared.txt"),
+      { id: "remote/shared.txt", name: "shared.txt", size: 12, directory: false, modifiedMs: 5000, available: false });
+
+    await assert.rejects(documents.providerStat("local/remote/shared.txt"),
+      /not available on this device/);
+    await assert.rejects(documents.providerOpen("local/remote/shared.txt", "r"),
+      /not available on this device/);
+
+    assert.equal(documents.providerIsChild("syncpeer-root", "local/notes/"), false,
+      "A Local-scoped id is never a child of the All root");
+    assert.equal(documents.providerIsChild("syncpeer-local-root", "local/notes/"), true);
+    assert.equal(documents.providerIsChild("local/notes/", "notes/"), false);
+    assert.equal(documents.providerIsChild("notes/", "local/notes/entry.txt"), false);
+    assert.equal(documents.providerIsChild("local/notes/", "local/remote/shared.txt"), false,
+      "Subtrees stay inside their scope and folder");
+    assert.equal(documents.providerIsChild("local/notes/", "local/notes/entry.txt"), true);
+  } finally { await documents.close(); }
+});
+
+test("directory snapshots are advisory for folders without local storage", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "snapshot-advisory-fixture", deviceCounterId: "18", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const snapshot = { entries: [], versionKey: "", loadedAtMs: 1 };
+  try {
+    await documents.initialize();
+    await documents.createVault("synthetic-master-password", false);
+    await documents.register({ id: "remote", label: "Remote", browseOnly: true });
+    // A released or browse-only folder has no private store to snapshot into; the
+    // listing that produced these entries must still succeed.
+    await documents.saveDirectorySnapshot("remote", "device-1", "", snapshot);
+    await assert.rejects(documents.saveDirectorySnapshot("missing", "device-1", "", snapshot),
+      /Document folder is unavailable/);
+    await documents.lock();
+    await assert.rejects(documents.saveDirectorySnapshot("remote", "device-1", "", snapshot),
+      /Document vault is locked/);
+  } finally { await documents.close(); }
+});
+
+test("directory ids tolerate a trailing slash from document clients", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "trailing-slash-fixture", deviceCounterId: "19", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    const directoryId = (await documents.create(rootId, "journal", true)).id;
+    assert.deepEqual(await documents.list(`${directoryId}/`), []);
+    assert.equal((await documents.stat(`${directoryId}/`)).directory, true);
+    assert.deepEqual((await documents.providerList(`local/${directoryId}/`)).map(entry => entry.id), []);
+  } finally { await documents.close(); }
+});
+
+test("same KeePass file name in two folders keeps distinct stable document URIs", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const open = async () => {
+    const documents = createDocumentFilesystem({
+      profileId: "keepass-uri-fixture", deviceCounterId: "20", openStorage,
+      profile: await openStorage("profile"), randomBytes,
+      rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+        save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+    });
+    await documents.initialize();
+    return documents;
+  };
+  const documents = await open();
+  let second;
+  try {
+    await documents.createLocalVault();
+    for (const folderId of ["vaults-private", "vaults-work"]) {
+      await documents.register({ id: folderId, label: folderId, password: "synthetic-native-password" });
+      const rootId = encodeDocumentId(folderId, "");
+      const id = (await documents.create(rootId, "keepass2db.kdbx", false)).id;
+      // The id is the persisted identity; no display abbreviation may change it.
+      assert.equal(id, `${folderId}/keepass2db.kdbx`);
+      assert.equal((await documents.providerStat(id)).id, id);
+    }
+    const first = await documents.providerStat("vaults-private/keepass2db.kdbx");
+    const other = await documents.providerStat("vaults-work/keepass2db.kdbx");
+    assert.notEqual(first.id, other.id, "Identical file names in different folders never share a URI");
+    // Restart: a new filesystem instance must resolve the same persisted ids.
+    const restarted = await open();
+    second = restarted;
+    assert.equal((await restarted.providerStat("vaults-private/keepass2db.kdbx")).id,
+      "vaults-private/keepass2db.kdbx");
+    // DocumentsUI keys a persisted grant on the document URI; the full id must
+    // survive a URI round trip, not just its last path segment.
+    const uri = `content://dev.syncpeer.app.documents/document/${encodeURIComponent(first.id)}`;
+    assert.equal(decodeURIComponent(uri.split("/document/")[1]), "vaults-private/keepass2db.kdbx");
+    assert.equal("vaults-private/keepass2db.kdbx".split("/").at(-1), "keepass2db.kdbx",
+      "A last-path-segment display shows only the file name; the persisted URI keeps the folder");
+  } finally {
+    await second?.close();
+    await documents.close();
+  }
+});
+
+test("a remote-only file opens through the bounded preview cache without a local copy", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let fetches = 0;
+  const encoder = new TextEncoder();
+  const remote = {
+    entries: [{ name: "report.txt", type: "file" as const, size: 11, modifiedMs: 5_000 }],
+    content: encoder.encode("preview me!"),
+  };
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "provider-preview-fixture", deviceCounterId: "22", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+    remoteDirectory: async () => remote.entries,
+    fetchRemoteFile: async (_folderId, _path, maxBytes) => {
+      fetches += 1;
+      assert.equal(maxBytes, 8 * 1024 * 1024);
+      return remote.content.slice();
+    },
+  });
+  const readAll = async (handle: number, size: number) =>
+    new TextDecoder().decode(await documents.read(handle, 0, size));
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "remote", label: "Remote", browseOnly: true });
+    const settingsBefore = await documents.profileSettings();
+    const folder = (await documents.status()).folders.find(value => value.id === "remote")!;
+
+    const first = await documents.providerOpen("remote/report.txt", "r");
+    assert.equal(await readAll(first, 11), "preview me!");
+    await documents.release(first);
+    assert.equal(fetches, 1, "the preview is fetched once");
+    assert.deepEqual((await documents.profileSettings()).folders, settingsBefore.folders,
+      "previewing never creates a favorite");
+    assert.ok(!roots.get(folder.storageId)!.files.has("report.txt"),
+      "the preview is an encrypted record, not a plaintext cache file");
+
+    const second = await documents.providerOpen("remote/report.txt", "r");
+    assert.equal(await readAll(second, 11), "preview me!");
+    await documents.release(second);
+    assert.equal(fetches, 1, "a matching cached preview is reused");
+
+    remote.content = encoder.encode("changed view");
+    remote.entries[0] = { ...remote.entries[0], size: remote.content.length, modifiedMs: 6_000 };
+    const third = await documents.providerOpen("remote/report.txt", "r");
+    assert.equal(await readAll(third, 12), "changed view");
+    await documents.release(third);
+    assert.equal(fetches, 2, "changed remote metadata refetches instead of serving stale bytes");
+
+    await assert.rejects(documents.providerOpen("local/remote/report.txt", "r"),
+      /not available on this device/);
+    await assert.rejects(documents.providerOpen("remote/report.txt", "w"),
+      /before editing it here/);
+  } finally { await documents.close(); }
+});
+
+test("the provider preview cache stays bounded", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  const encoder = new TextEncoder();
+  const remote = { names: Array.from({ length: 33 }, (_, index) => `f${index}.txt`), content: encoder.encode("x") };
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "provider-preview-bound-fixture", deviceCounterId: "23", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+    remoteDirectory: async () => remote.names.map(name => ({ name, type: "file" as const, size: 1, modifiedMs: 1_000 })),
+    fetchRemoteFile: async () => remote.content.slice(),
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "remote", label: "Remote", browseOnly: true });
+    const folder = (await documents.status()).folders.find(value => value.id === "remote")!;
+    for (const name of remote.names) {
+      const handle = await documents.providerOpen(`remote/${name}`, "r");
+      await documents.release(handle);
+    }
+    const blobs = [...roots.get(folder.storageId)!.files.keys()]
+      .filter(name => name.startsWith(".syncpeer-provider-preview-"));
+    assert.equal(blobs.length, 32, "only the newest 32 previews are kept");
+  } finally { await documents.close(); }
+});
+
+test("missing-file preview shows the count before any deletion is recorded", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "native-preview-fixture", deviceCounterId: "24", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "native", label: "Native", password: "synthetic-native-password",
+      storageBackend: "native", nativeRootId: "native-directory" });
+    const rootId = encodeDocumentId("native", "");
+    const names = Array.from({ length: 9 }, (_, index) => `f${index}.txt`);
+    for (const name of names) {
+      const id = (await documents.create(rootId, name, false)).id;
+      const handle = await documents.open(id, "w");
+      await documents.write(handle, 0, new TextEncoder().encode(name));
+      await documents.flush(handle);
+      await documents.release(handle);
+    }
+    const content = roots.get("native-directory")!;
+    for (const name of names.slice(0, 8)) content.files.delete(name);
+
+    assert.deepEqual(await documents.nativeBulkLossPreview("native"),
+      { blocked: true, missing: 8, known: 9 });
+    assert.equal((await documents.providerList(rootId)).length, 9,
+      "previewing never changes what the index reports");
+    await documents.confirmNativeBulkLoss("native");
+    assert.deepEqual(await documents.nativeBulkLossPreview("native"),
+      { blocked: false, missing: 0, known: 1 });
+  } finally { await documents.close(); }
+});
+
+test("a locked vault reports precise errors for listing and snapshots", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "locked-runtime-fixture", deviceCounterId: "28", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const snapshot = { entries: [], versionKey: "", loadedAtMs: 1 };
+  try {
+    await documents.initialize();
+    await documents.createVault("synthetic-master-password", false);
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    const fileId = (await documents.create(rootId, "entry.txt", false)).id;
+    await documents.lock();
+    assert.equal((await documents.status()).vault.phase, "locked");
+    // A provider listing and a snapshot save while locked must be precise
+    // failures, never a generic runtime/IllegalStateException.
+    await assert.rejects(documents.providerList("syncpeer-root"), /Document vault is locked/);
+    await assert.rejects(documents.providerList(rootId), /Document vault is locked/);
+    await assert.rejects(documents.providerStat(fileId), /Document vault is locked/);
+    await assert.rejects(documents.saveDirectorySnapshot("notes", "device-1", "", snapshot),
+      /Document vault is locked/);
+    await documents.unlock("synthetic-master-password");
+    assert.ok((await documents.providerList(rootId)).some(entry => entry.id === fileId));
+    await documents.saveDirectorySnapshot("notes", "device-1", "", snapshot);
+  } finally { await documents.close(); }
+});
+
+test("concurrent enumeration and snapshot saves do not lose writes", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "concurrent-snapshot-fixture", deviceCounterId: "29", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    for (const name of ["a.txt", "b.txt", "c.txt"]) {
+      const id = (await documents.create(rootId, name, false)).id;
+      const handle = await documents.open(id, "w");
+      await documents.write(handle, 0, new TextEncoder().encode(name));
+      await documents.flush(handle);
+      await documents.release(handle);
+    }
+    // Enumerations and snapshot saves race the same private store; every save
+    // must be serialized and every listing must stay consistent.
+    const listings = Array.from({ length: 8 }, () => documents.providerList(rootId));
+    const snapshots = Array.from({ length: 8 }, (_, index) =>
+      documents.saveDirectorySnapshot("notes", `device-${index}`, "", {
+        entries: [], versionKey: "", loadedAtMs: index }));
+    const results = await Promise.all([...listings, ...snapshots]);
+    const listed = results.slice(0, listings.length) as Array<Array<{ id: string }>>;
+    assert.ok(listed.every(entries => entries.length === 3), "every concurrent listing is complete");
+    assert.ok((await documents.providerList(rootId)).length === 3);
+  } finally { await documents.close(); }
+});
+
+test("browsing stays consistent while a large download is in progress", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "concurrent-download-browse-fixture", deviceCounterId: "30", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const bytes = new Uint8Array(1024 * 1024).map((_, index) => index % 251);
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    const handle = await documents.beginDownload("notes", "large.bin", bytes.length, 1000, null,
+      { encrypted: false });
+    const chunk = 131072;
+    const writes: Array<Promise<unknown>> = [];
+    let browsed = 0;
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      writes.push(documents.writeBatch(handle, [{ offset, bytes: bytes.slice(offset, offset + chunk) }]));
+      if (offset === 3 * chunk) {
+        // Browsing runs against the published index, never the open draft.
+        for (let run = 0; run < 5; run++) {
+          const listed = await documents.providerList(rootId);
+          assert.ok(!listed.some(entry => entry.name === "large.bin"),
+            "an in-progress download is not published as a finished file");
+          browsed += 1;
+        }
+      }
+    }
+    await Promise.all(writes);
+    await documents.finishDownload(handle);
+    const listed = await documents.providerList(rootId);
+    assert.ok(listed.some(entry => entry.name === "large.bin"));
+    const read = await documents.open(encodeDocumentId("notes", "large.bin"), "r");
+    assert.equal(await documents.size(read), bytes.length);
+    await documents.release(read);
+    assert.equal(browsed, 5);
+  } finally { await documents.close(); }
+});
+
+test("Local-scoped stat and open work for files that are available locally", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "local-scope-stat-fixture", deviceCounterId: "31", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
+    const rootId = encodeDocumentId("notes", "");
+    const fileId = (await documents.create(rootId, "entry.txt", false)).id;
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, new TextEncoder().encode("local bytes"));
+    await documents.flush(handle);
+    await documents.release(handle);
+    // A Local-scoped client (KeePass preloads its database this way) must be able
+    // to stat and open a file that is present, not only list it.
+    const scoped = `local/${fileId}`;
+    assert.equal((await documents.providerStat(scoped)).available, true);
+    const read = await documents.providerOpen(scoped, "r");
+    assert.equal(new TextDecoder().decode(await documents.read(read, 0, 11)), "local bytes");
+    await documents.release(read);
+    assert.equal((await documents.providerStat(fileId)).available, true);
+  } finally { await documents.close(); }
+});

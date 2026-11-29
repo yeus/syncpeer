@@ -8,6 +8,10 @@ export interface SyncpeerFolderSettings {
   exclusions: FavoriteExclusion[];
   ignorePatterns: string[];
   paused: boolean;
+  /** Per-folder network override; absent inherits the profile value. */
+  allowMetered?: boolean;
+  /** Per-folder power override; absent inherits the profile value. */
+  requireCharging?: boolean;
 }
 
 export interface SyncpeerProfileSettings {
@@ -66,7 +70,10 @@ const normalizeFavorite = (folderId: string, value: unknown): FavoriteRecord => 
 const normalizeFolder = (folderId: string, value: unknown): SyncpeerFolderSettings => {
   const folder = value as Partial<SyncpeerFolderSettings>;
   if (!folder || typeof folder !== "object" || !Array.isArray(folder.favorites) || !Array.isArray(folder.exclusions) ||
-    !Array.isArray(folder.ignorePatterns) || typeof folder.paused !== "boolean" || folder.favorites.length > 10000 ||
+    !Array.isArray(folder.ignorePatterns) || typeof folder.paused !== "boolean" ||
+    (folder.allowMetered !== undefined && typeof folder.allowMetered !== "boolean") ||
+    (folder.requireCharging !== undefined && typeof folder.requireCharging !== "boolean") ||
+    folder.favorites.length > 10000 ||
     folder.exclusions.length > 10000 || folder.ignorePatterns.length > 1000) throw new Error("Invalid folder settings.");
   return {
     favorites: folder.favorites.map(item => normalizeFavorite(folderId, item)),
@@ -77,6 +84,8 @@ const normalizeFolder = (folderId: string, value: unknown): SyncpeerFolderSettin
     }),
     ignorePatterns: folder.ignorePatterns.map(value => settingsText(value, "ignore pattern", 1024)),
     paused: folder.paused,
+    ...(folder.allowMetered === undefined ? {} : { allowMetered: folder.allowMetered }),
+    ...(folder.requireCharging === undefined ? {} : { requireCharging: folder.requireCharging }),
   };
 };
 

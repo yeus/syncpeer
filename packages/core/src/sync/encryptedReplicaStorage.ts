@@ -1,26 +1,13 @@
 import { encryptUntrustedFilename } from "../core/model/untrusted.js";
-import { createEncryptedDownloadSink, loadEncryptedDiskMetadata, readEncryptedDiskRange, type EncryptedFileSource } from "./encryptedFilesystem.js";
+import { createEncryptedDownloadSink, loadEncryptedDiskMetadata, readEncryptedDiskRange } from "./encryptedFilesystem.js";
 import { readEncryptedNamespace } from "./encryptedNamespace.js";
-import { loadEncryptedReplicaIndex, saveEncryptedReplicaIndex } from "./encryptedReplicaPersistence.js";
-import type { ReplicaEntry, ReplicaSource } from "./replicaIndex.js";
+import { createEncryptedReplicaIndexStorage } from "./encryptedReplicaPersistence.js";
 import type { ReplicaStorage } from "./replicaStorage.js";
-import type { FileDownloadSink } from "../transfer/stream.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
+import { createStableByteReader, type ReplicaByteStorage } from "./replicaByteStorage.js";
 
-export interface ReplicaByteStorage extends ReplicaSource {
-  stat: (path: string) => Promise<ReplicaEntry | null>;
-  createSink: (path: string, size: number) => Promise<Pick<FileDownloadSink, "write" | "commit" | "abort" | "maxWriteSize">>;
-  /** Fast paths for bounded private records; native adapters keep atomic per-file replacement semantics. */
-  readFile?: (path: string, maxSize: number) => Promise<Uint8Array>;
-  writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
-  readFiles?: (paths: readonly string[], maxTotalSize: number) => Promise<Uint8Array[]>;
-  writeFiles?: (files: readonly { path: string; bytes: Uint8Array }[]) => Promise<void>;
-  makeDirectory: (path: string) => Promise<void>;
-  remove: (path: string, directory: boolean) => Promise<void>;
-  /** Delete a validated set of regular files with one durability barrier when supported. */
-  removeFiles?: (paths: readonly string[]) => Promise<void>;
-  flushChanges: (paths: string[]) => Promise<void>;
-}
+export type { ReplicaByteStorage } from "./replicaByteStorage.js";
+
 /** Encryption and replica semantics stay in core; adapters own byte mechanics. */
 export function createEncryptedReplicaStorage(bytes: ReplicaByteStorage, options: {
   folderKey: Uint8Array;
@@ -30,50 +17,21 @@ export function createEncryptedReplicaStorage(bytes: ReplicaByteStorage, options
   /** Archive the supplied ciphertext path durably, without removing the source. */
   archive: (storedPath: string, path: string) => Promise<void>;
 }): ReplicaStorage {
-  const indexPath = ".syncpeer-replica-index";
+  const index = createEncryptedReplicaIndexStorage(bytes, {
+    ...options,
+    hasContentEntries: async () => (await bytes.listEntries()).some(entry => !isInternalReplicaPath(entry.path)),
+  });
   const storedPath = async (path: string) => {
     assertReplicaPath(path);
     if (isInternalReplicaPath(path)) throw new Error("Internal encrypted replica path.");
     return encryptUntrustedFilename(options.folderKey, path);
   };
-  const readStored = async <T>(path: string, operation: (source: EncryptedFileSource) => Promise<T>) => {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      await options.checkHealth();
-      const before = await bytes.stat(path);
-      if (!before || before.type !== "file") throw new Error("Encrypted replica file unavailable.");
-      const source = { size: before.size, readRange: (offset: number, size: number) => bytes.readRange(path, offset, size) };
-      const outcome = await operation(source).then(value => ({ value }), error => ({ error }));
-      const after = await bytes.stat(path);
-      if (!after || after.revision !== before.revision || after.size !== before.size || after.type !== "file") {
-        if ("value" in outcome && outcome.value instanceof Uint8Array) outcome.value.fill(0);
-        if (attempt < 4) continue;
-        throw new Error("Encrypted replica changed during read.");
-      }
-      if ("error" in outcome) throw outcome.error;
-      await options.checkHealth();
-      return outcome.value;
-    }
-    throw new Error("Encrypted replica changed during read.");
-  };
-  const loadIndex: ReplicaStorage["loadIndex"] = async () => {
-    await options.checkHealth();
-    if (!await bytes.stat(indexPath)) {
-      if ((await bytes.listEntries()).some(entry => !isInternalReplicaPath(entry.path))) {
-        throw new Error("Encrypted replica index is missing; recover or import its history before synchronizing.");
-      }
-      return null;
-    }
-    return readStored(indexPath, source => loadEncryptedReplicaIndex(source, options.folderKey));
-  };
+  const readStored = createStableByteReader(bytes, options.checkHealth);
+  const loadIndex = index.loadIndex;
   return {
     withLock: operation => options.withLock(async () => { await options.checkHealth(); return operation(); }),
     loadIndex,
-    saveIndex: async index => {
-      await options.checkHealth();
-      await saveEncryptedReplicaIndex({ index, folderKey: options.folderKey, randomBytes: options.randomBytes,
-        createSink: (_info, size) => bytes.createSink(indexPath, size), writeFile: bytes.writeFile });
-      await bytes.flushChanges([indexPath]);
-    },
+    saveIndex: index.saveIndex,
     listEntries: async () => {
       await options.checkHealth();
       const namespace = await readEncryptedNamespace(bytes, options.folderKey);

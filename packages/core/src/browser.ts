@@ -125,6 +125,8 @@ export {
 } from "./ui/favoriteSelection.js";
 export type { DocumentVersionRecord } from "./ui/browserClient.js";
 export { cacheQuotaBytes, defaultFolderSettings, defaultProfileSettings, normalizeProfileSettings, planCacheEvictions } from "./sync/profileSettings.js";
+export { folderPolicyPauseReason, folderTransferAllowed, resolveFolderPolicy, sessionPolicyFor } from "./sync/folderPolicy.js";
+export type { EffectiveFolderPolicy, TransferPolicyState } from "./sync/folderPolicy.js";
 export type { CacheCandidate, SyncpeerFolderSettings, SyncpeerProfileSettings } from "./sync/profileSettings.js";
 export {
   assessFolderRetention,

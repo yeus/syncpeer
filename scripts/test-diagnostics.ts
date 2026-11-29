@@ -117,6 +117,26 @@ const main = async (): Promise<void> => {
       args: ["--experimental-strip-types", "--test", "scripts/test-replica-storage.ts", "scripts/test-replica-file-source.ts", "scripts/test-replica-writable-file.ts"],
     },
     {
+      name: "Large-folder metadata baseline",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-metadata-benchmark.ts"],
+    },
+    {
+      name: "Storage backend migration",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-folder-migration.ts"],
+    },
+    {
+      name: "Folder network and power policy",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-folder-policy.ts"],
+    },
+    {
+      name: "Native directory replica backend",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-directory-replica.ts"],
+    },
+    {
       name: "Encrypted filesystem format",
       command: process.execPath,
       args: ["--experimental-strip-types", "--test", "scripts/test-encrypted-filesystem.ts", "scripts/test-native-filesystem.ts", "scripts/test-replica-persistence.ts", "scripts/test-encrypted-replica.ts", "scripts/test-credential-vault.ts", "scripts/test-personal-space.ts", "scripts/test-personal-space-sharing.ts", "scripts/test-personal-space-changes.ts", "scripts/test-personal-space-pairing.ts", "scripts/test-personal-space-pairing-transport.ts", "scripts/test-browser-pairing.ts", "scripts/test-personal-space-settings.ts"],

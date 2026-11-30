@@ -1,15 +1,13 @@
 # Syncpeer 0.7.1 alpha evidence
 
-Status: **alpha.1 sandbox gate green for the nine implemented requirements, but the expanded 0.7.1
-scope is not alpha-ready.** On 2026-11-29 a tenth 0.7.1 requirement, `folder-existing-directory-conversion`,
-was added as `planned` and is explicitly gated on an agent plan-mode clarification pass. The evidence
-below remains valid for the nine implemented requirements, including both KeePass2Android peer acceptance
-variants. Do not publish 0.7.1 alpha.1 as feature-complete until the new requirement is implemented and
-verified or explicitly moved out of 0.7.1.
+Status: **alpha.1 sandbox-ready for all eleven 0.7.1 requirements.** On 2026-11-29 the eleventh requirement,
+`native-case-collision-safety`, was planned under a design/approval gate, approved, implemented and verified. The
+full feasible sandbox gate is green, including both KeePass2Android acceptance variants, the real-peer Android
+conversion run and a real `/sdcard` case-collision refusal. External checks that need a physical phone, signing
+keys, compatible desktop hosts or a real relay soak remain pending alpha acceptance.
 
-Source state: `d19976b` **plus an uncommitted catalog/planning update** adding the planned 0.7.1
-conversion requirement. No commit, tag, push or publication was performed. Treat the revision as
-"d19976b + dirty tree" until a release commit exists.
+Source state: implementation commit `1bfe3c8` and design-record commit `223c9cc`, plus this catalog/evidence
+commit. The agent created these commits with the user's authorization; no tag, push or publication was performed.
 
 ## Requirement status
 
@@ -24,36 +22,69 @@ conversion requirement. No commit, tag, push or publication was performed. Treat
 | `android-alpha2-document-runtime-reliability` | Implemented, headless + restart-verified | locked-vault list/stat/snapshot errors, concurrent enumeration+snapshot test, provider failure translator (JVM tests), device restart checks |
 | `android-alpha2-session-reliability` | Implemented, headless-verified (no device relay reproduction) | `test-relay-retry.ts` (6), `test-connection-management.ts` (57, incl. stale arbitration + single transition), plugin JVM tests |
 | `android-alpha2-metadata-memory-performance` | Implemented baseline + device numbers, no bottleneck reproduced | `test-metadata-benchmark.ts`, concurrent browse test, device PSS/RSS and listing timings |
-| `folder-existing-directory-conversion` | Planned; agent plan-mode clarification required before implementation | No implementation. Dry-run classification/counts, explicit confirmation, conflict preservation and bidirectional convergence acceptance are not run. |
+| `folder-existing-directory-conversion` | Implemented; headless + API 36 emulator/real-peer verified | `test-folder-conversion.ts` (22), `test-folder-migration.ts` (14), `test-directory-replica.ts` (16), settings UI, SAF picker + pre-populated folder conversion, conflict copy, two-way Syncthing peer sync, restart, cleanup, overlap, conversion-preview collision refusal and missing-root refusal |
+| `native-case-collision-safety` | Implemented; headless + API 36 real-filesystem verified | `pathCaseCollisions.ts`; scan/receive fail-closed tests; capability tests; settings collision state; `test:android:peer:conversion` real `/sdcard` Photos/photos collision |
 
-## Open 0.7.1 scope: existing-directory conversion
+## Existing-directory conversion (implemented 2026-11-29)
 
-`folder-existing-directory-conversion` (added 2026-11-29) asks for a guided conversion of a
-DocumentsProvider-backed shared folder to a normal native folder backed by an already existing directory
-such as `DCIM/Camera`, with a read-only dry run, explicit confirmation and normal bidirectional sync
-afterwards. It is not implemented. Per the catalog, implementation is gated on an agent plan-mode session
-that resolves the target-grant, merge/version, dry-run accuracy/cost, conflict UX, rollback/cleanup and
-Android storage questions recorded in the catalog row. This requirement was added after the alpha.1 gate
-evidence below was recorded, so that evidence does not cover it.
+`folder-existing-directory-conversion` was planned under the catalog gate, approved, implemented and verified.
+Folder settings can pick an already existing SAF directory, show a strictly read-only preview (identical,
+conflict, upload, download, local-only, resurrect and unavailable counts), require explicit confirmation, then
+pause the folder, copy remote-only and conflict-loser files through the existing migration writer/verifier,
+rebind with rollback and resume native synchronization. The local file keeps the original path; the remote
+conflict loser is preserved as a standard `.sync-conflict-*` copy. The old virtual copy remains until the
+explicit cleanup action, and cleanup never deletes the selected directory.
+
+Direct-path conversion is deliberately not offered in 0.7.1: the read-only preview cannot inspect an
+uninitialized markerless direct backend. New native folders still support direct access. A post-rebind scan may
+mint local versions for identical files (existing migration behavior), and MediaStore/gallery indexing remains
+0.7.2 scope.
+
+## Native case-collision safety (implemented 2026-11-29)
+
+`native-case-collision-safety` is backend-aware: Android SAF/direct native roots are case-insensitive, the
+private profile and encrypted virtual storage are case-sensitive, and desktop native roots—including the
+CLI/Node `peer-folder` backend—are probed on first open. The app caches the probe; the CLI probes when a
+`peer-folder` process opens the folder. Unknown or failed probes fall back to conservative case-insensitive checks with
+a warning. One shared helper detects full-path and ancestor case-only collisions within and across remote, local
+and index sets, including tombstones and generated conflict-copy destinations.
+
+Scan refuses before index save, version creation or tombstones. Receive plans the batch and refuses before the
+first write, rename, removal or index publication. The folder status keeps the collision after a failed attempt
+until a successful receive; folder settings show the colliding paths and rename guidance. Case-sensitive
+backends still allow `Photos/a.txt` and `photos/a.txt` to coexist. The decision record is
+`docs/0.7.1-case-sensitivity-contract.md`.
+
+Limits: comparison is lowercase equivalence, not full Unicode case folding; the desktop probe writes and removes
+one temporary file on first open; there is no explicit capability override.
 
 ## Sandbox gate (run on this working tree)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Headless suite | `npm run test:headless` | 64 passed, 0 failed, 2 skipped (external peers/API need opt-in). Two of six full runs failed the "Syncpeer peer TLS interoperability" phase, which passes 5/5 in isolation and in the other full runs; treat it as a timing-sensitive flake that still needs a root cause. |
+| Headless suite | `npm run test:headless` | 64 passed, 0 failed, 2 skipped (external peers/API need opt-in). The new conversion tests run inside the storage-migration phase. The earlier timing-sensitive "Syncpeer peer TLS interoperability" flake did not reproduce in this run. |
+| Folder conversion unit tests | `node --experimental-strip-types --test scripts/test-folder-conversion.ts` | 22 passed, 0 failed |
+| Folder migration/conversion integration | `node --experimental-strip-types --test scripts/test-folder-migration.ts` / `test-directory-replica.ts` | 14 / 16 passed, 0 failed |
+| Folder settings UI | `npm run test:settings-ui` | conversion preview/confirm/cancel/refusal and case-collision warning/guidance passed |
+| Native case-collision tests | `node --experimental-strip-types --test scripts/test-directory-replica.ts` / `test-replica-control.ts` / `test-native-filesystem.ts`; node probe in `test-folder-sync.ts` | 16 / 12 / 10 passed, 0 failed; node probe passed |
+| Replica index and document status | `node --experimental-strip-types --test scripts/test-replica-index.ts` / `test-document-filesystem.ts` | 26 / 46 passed, 0 failed; open-scan collision retained in status |
+| Desktop case probe | `cargo test --lib native_folders` | 7 passed, 0 failed |
 | Lint | `npm run lint` | clean |
 | App typecheck | `npm run typecheck:app` | clean |
 | Document runtime typecheck | `tsc --noEmit -p packages/tauri-shell/tsconfig.documents.json` | clean |
 | Production build | `npm run build` | release binary built |
 | Security scan | `npm run security:scan` | passed |
 | Rust unit tests | `cargo test --lib native_folders` / `cargo test --lib replica_storage` | 6 / 18 passed |
-| Android plugin unit tests | `./gradlew :tauri-plugin-syncpeer-android:testDebugUnitTest` | 55 passed, 0 failed |
-| KeePass2Android peer acceptance | `npm run test:android:peer:keepass` and the `keepass-interrupt` variant | both passed (interrupt needed one retry after a transient connection timeout) |
+| Android plugin unit tests | `./gradlew :tauri-plugin-syncpeer-android:testDebugUnitTest` | 57 passed, 0 failed |
+| KeePass2Android peer acceptance | `npm run test:android:peer:keepass` and the `keepass-interrupt` variant | both passed |
 | Android debug APK | `npm run build:android:e2e` | universal x86_64 debug APK built |
-| Android device smoke | `node scripts/android-native-folder-smoke.mjs` (with `SYNCPEER_ANDROID_DIRECT_FOLDER=1`) | 11/11 checks |
+| Android device smoke | `SYNCPEER_ANDROID_SAF_FOLDER=1 node scripts/android-native-folder-smoke.mjs` | 11/11 checks; direct-path smoke was not rerun for this change |
+| Android conversion + real-peer sync | `SYNCPEER_ANDROID_PEER_API=36 SYNCPEER_ANDROID_PEER_CONVERSION_ONLY=1 node --import tsx scripts/test-android-peer.ts` | passed: SAF picker, pre-populated folder, conflict copy, local/remote-only adoption, two-way Syncthing peer sync, restart, cleanup, overlap and missing-root refusal |
 | Modern Android E2E smoke | `node scripts/test-android-e2e.mjs --expect-sdk 36 --modern-smoke` | passed |
 | Peer interoperability | covered by the gate's local Syncthing diagnostics (`scripts/test-local.ts`, `scripts/test-folder-sync-integration.ts`) | passed |
 | Desktop AppImage/Flatpak | not run | needs a compatible host |
+| Physical phone / signed artifacts / relay soak | not run | pending alpha acceptance; not claimed as passing |
+| Android case-collision refusal | API 36 real-peer conversion phase | passed before write; local differently-cased file retained; collision list surfaced |
 
 Device smoke checks: encrypted folder round trip, two provider roots, Local-scoped listing, KeePass ids
 keeping their folder, identical names never sharing an id, ids surviving restart, vault/content/ids
@@ -64,6 +95,16 @@ wrote a real plaintext file at the selected SAF path with no duplicate copy in p
 
 - Provider previews are bounded to 8 MiB and cached in the released folder's private store (32 entries,
   oldest evicted). The live remote-open path against a real peer is covered headlessly only.
+- Existing-directory conversion is offered through the Android SAF picker. Direct-path conversion is not
+  offered because preview is marker-free/read-only; new native folders still support direct access.
+- Conversion preview hashes same-size candidates and refuses remote entries whose bytes are not already
+  available in the virtual backend. It does not download during the preview. The post-rebind scan may mint
+  local versions for identical files, which is existing migration behavior rather than content change.
+- Conversion and normal scan/receive refuse remote/local paths that differ only by case, including ancestor
+  components and generated `.sync-conflict-*` destinations. The comparison is lowercase equivalence, not full
+  Unicode case folding. A desktop capability probe writes and removes one temporary file on first open; the CLI
+  probes per `peer-folder` process, and there is no explicit capability override.
+- MediaStore/gallery indexing of converted folders remains `android-native-media-integration` 0.7.2 scope.
 - Backend migration keeps archived versions from the previous backend in the old storage data; the
   explicit finish step removes only the previous encrypted content and never a user-selected directory.
 - Bulk deletion confirmation is enforced in core and surfaced as an error; there is no preview dialog.
@@ -113,10 +154,14 @@ npm run build
 npm run security:scan
 (cd packages/tauri-shell/src-tauri && cargo test --lib native_folders)
 (cd packages/tauri-shell/src-tauri && cargo test --lib replica_storage)
+node --experimental-strip-types --test scripts/test-folder-conversion.ts
+node --experimental-strip-types --test scripts/test-folder-migration.ts
+node --experimental-strip-types --test scripts/test-directory-replica.ts
+npm run test:settings-ui
 npm run build:android:e2e
-node scripts/android-native-folder-smoke.mjs
-SYNCPEER_ANDROID_DIRECT_FOLDER=1 node scripts/android-native-folder-smoke.mjs
+SYNCPEER_ANDROID_SAF_FOLDER=1 node scripts/android-native-folder-smoke.mjs
 node scripts/test-android-e2e.mjs --expect-sdk 36 --modern-smoke
+SYNCPEER_ANDROID_PEER_API=36 SYNCPEER_ANDROID_PEER_CONVERSION_ONLY=1 node --import tsx scripts/test-android-peer.ts
 SYNCPEER_ANDROID_PEER_KEEPASS_ONLY=1 npm run test:android:peer:keepass
 npm run test:android:peer:keepass-interrupt
 ```

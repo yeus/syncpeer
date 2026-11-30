@@ -96,9 +96,12 @@ async function runSettingsUiTest(browser) {
   console.log("Passed: device identity backup secrets are hidden by default and revealable.");
   assert.equal(await browser.$("[data-testid='folder-password-photos']").isExisting(), false);
   assert.equal(await browser.$("[aria-label='Forget saved folder password']").isExisting(), false);
+  await click("[data-testid='case-warning-fixture']");
   await click("[data-testid=folder-root-photos]");
   await waitFor("[data-testid=folder-settings-page]");
   assert.match(await browser.$("[data-testid=folder-settings-page] h1").getText(), /Folder settings: Photos/);
+  assert.match(await text(), /Case sensitivity could not be verified/);
+  assert.match(await text(), /Case-insensitive path collision/);
   await waitFor("textarea");
   assert.equal(await browser.$("textarea").getValue(), "photos-only");
   assert.doesNotMatch(await text(), /documents-only|Personal-space backup|Change master password|Synchronization defaults|synthetic-never-rendered-credential/);
@@ -140,8 +143,36 @@ async function runSettingsUiTest(browser) {
   assert.equal(sameRow, true);
   await click("[data-testid='folder-password-toggle']");
   assert.equal(await browser.$("[data-testid='folder-password-photos']").isExisting(), false);
+
+  await clickText("Use an existing local folder");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  assert.match(await text(), /1 file\(s\) already identical/);
+  assert.match(await text(), /1 conflict\(s\)/);
+  assert.match(await text(), /1 remote file\(s\) to copy into this folder/);
+  const previewCall = (await calls()).findLast(call => call.operation === "folderConversionPreview");
+  assert.equal(previewCall.nativeRootId, "synthetic-native-root");
+  assert.equal(await browser.$("[data-testid='folder-conversion-cancel']").isEnabled(), true);
+  await click("[data-testid='folder-conversion-cancel']");
+  await browser.waitUntil(async () => await browser.execute(() => document.body.dataset.forgotRoot) ===
+    "synthetic-native-root");
+
+  await clickText("Use an existing local folder");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  await click("[data-testid='folder-conversion-confirm']");
+  await browser.waitUntil(async () => (await calls()).some(call => call.operation === "startFolderConversion"));
+  const startCall = (await calls()).findLast(call => call.operation === "startFolderConversion");
+  assert.equal(startCall.planHash, "synthetic-conversion-plan");
+  assert.equal(startCall.confirm, true);
+
+  await click("[data-testid='conversion-refusal-fixture']");
+  await clickText("Use an existing local folder");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  assert.match(await text(), /Synthetic conversion refusal/);
+  assert.equal(await browser.$("[data-testid='folder-conversion-confirm']").isEnabled(), false);
+  await click("[data-testid='folder-conversion-cancel']");
+
   await back();
-  console.log("Passed: locked folder row routes to settings; verified passwords are collapsed with inline actions.");
+  console.log("Passed: folder conversion preview, explicit confirmation, cancellation and refusal blocking are wired.");
   console.log("Passed: folder menu scopes passwords, policies and exclusions to the selected folder.");
 
   await openSettings("storage");

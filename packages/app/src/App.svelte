@@ -181,7 +181,7 @@
     app.devices.peerDiscovery = observePeer(app.devices.peerDiscovery, id,
       { kind: "incoming", lastSeenAtMs: Date.now() });
   };
-  const { hostAdapter, platformAdapter, documentCommand, connectDocumentFolder, disconnectDocumentFolder, syncDocumentFolders, folderCredentials, biometric, checkLocalStorage, logFile, registerNativeFolder, nativeFolderMode, directFolderAccess } = createTauriAdapters({
+  const { hostAdapter, platformAdapter, documentCommand, connectDocumentFolder, disconnectDocumentFolder, syncDocumentFolders, folderCredentials, biometric, checkLocalStorage, logFile, registerNativeFolder, forgetNativeFolder, nativeFolderMode, directFolderAccess } = createTauriAdapters({
     onLog: entry => {
       pushClientLog(app, entry);
       if (entry.event !== "tauri.discovery.local.result") return;
@@ -1431,6 +1431,7 @@
       onRelease={(folderId, mode, confirmedText) => client.releaseLocalCopy(folderId, mode, confirmedText)}
       onSettingsSaved={applyProfileSettings} onMigrate={migrateDocumentFolder}
       nativeFolderMode={nativeFolderMode} chooseNativeFolder={registerNativeFolder}
+      {forgetNativeFolder}
     {directFolderAccess}
       onMigrateBackend={async (folderId, target) => {
         await documentCommand({ operation: "migrateFolderBackend", id: folderId, target });

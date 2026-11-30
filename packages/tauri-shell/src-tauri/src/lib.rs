@@ -99,6 +99,12 @@ struct NativeFolderRootRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct NativeFolderCaseSensitivityRequest {
+    folder_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CacheFileRequest {
     folder_id: String,
     path: String,
@@ -1416,6 +1422,16 @@ async fn syncpeer_native_folder_root(
         }
         _ => Err("Unknown native folder action.".into()),
     }
+}
+
+#[tauri::command]
+async fn syncpeer_native_folder_case_sensitivity(
+    app: tauri::AppHandle,
+    request: NativeFolderCaseSensitivityRequest,
+) -> Result<native_folders::CaseSensitivityReport, String> {
+    let root = app_data_root(&app)?;
+    let path = native_folders::resolve(&root, &request.folder_id)?;
+    native_folders::probe_case_sensitivity(&path)
 }
 
 #[tauri::command]
@@ -5360,6 +5376,7 @@ pub fn run() {
             syncpeer_remove_favorite,
             syncpeer_profile_storage_root,
             syncpeer_native_folder_root,
+            syncpeer_native_folder_case_sensitivity,
             syncpeer_profile_available_bytes,
             syncpeer_cache_file,
             syncpeer_cache_begin_file,

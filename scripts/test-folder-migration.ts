@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { BepFileInfo } from "@syncpeer/core/filesystem";
-import { planFolderMigration, runFolderMigration, type MigrationRecord } from "@syncpeer/core/filesystem";
+import { deriveUntrustedFolderCrypto, planFolderMigration, runFolderMigration, type MigrationRecord } from "@syncpeer/core/filesystem";
+import { saveMigrationRecord } from "../packages/core/dist/sync/documentPrivateRecords.js";
 import { randomBytes } from "node:crypto";
 import { createDocumentFilesystem } from "@syncpeer/core/filesystem";
 import { encodeDocumentId } from "@syncpeer/core/filesystem";
@@ -271,5 +272,222 @@ test("finalizing a switch to encrypted storage keeps the user's directory", asyn
       "Syncpeer never deletes files from a directory the user selected");
     await assert.rejects(documents.finalizeFolderMigration("notes", true),
       /no completed storage migration/);
+  } finally { await documents.close(); }
+});
+
+test("a migration file can copy from a different source path and defer commit", async () => {
+  const files = new Map([["remote/conflict.txt", bytesOf(5, 30)]]);
+  const destination = memoryDestination();
+  const source = files.get("remote/conflict.txt")!;
+  const plan = {
+    record: { format: 1 as const, folderId: "photos", from: virtualBinding, to: nativeBinding,
+      phase: "copying" as const, startedAtMs: 1, verifiedFiles: 0 },
+    files: [{ path: "local/conflict.txt.sync-conflict-fixture", sourcePath: "remote/conflict.txt",
+      size: source.length, modifiedMs: 1000, blocks: blocksOf(source) }],
+    directories: ["local"],
+    refusals: [],
+  };
+  const records: MigrationRecord[] = [];
+  const record = await runFolderMigration({ plan, source: memorySource(files), destination, hash: sha256,
+    commitOnSuccess: false, saveRecord: value => { records.push(value); } });
+  assert.equal(record.phase, "verifying");
+  assert.ok(records.every(value => value.phase !== "committed"));
+  assert.deepEqual([...destination.files.get("local/conflict.txt.sync-conflict-fixture")!], [...source]);
+});
+
+test("document conversion previews and merges an existing native directory", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-existing-directory-fixture", deviceCounterId: "28", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const encoder = new TextEncoder(), decoder = new TextDecoder();
+  const writeVirtual = async (path: string, text: string) => {
+    const fileId = (await documents.create(encodeDocumentId("camera", ""), path, false)).id;
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, encoder.encode(text));
+    await documents.flush(handle);
+    await documents.release(handle);
+    return fileId;
+  };
+  const writeNative = async (storage: Awaited<ReturnType<typeof openStorage>>, path: string, text: string) => {
+    const bytes = encoder.encode(text);
+    const sink = await storage.createSink(path, bytes.length);
+    await sink.write(0, bytes);
+    await sink.commit();
+  };
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    const identicalId = await writeVirtual("identical.txt", "same");
+    const conflictId = await writeVirtual("conflict.txt", "remote");
+    await writeVirtual("remote-only.txt", "remote-only");
+
+    const target = await openStorage("camera-native");
+    await target.initializeReplica({ adoptExisting: true });
+    await writeNative(target, "identical.txt", "same");
+    await writeNative(target, "conflict.txt", "local");
+    await writeNative(target, "local-only.txt", "local-only");
+
+    const preview = await documents.folderConversionPreview("camera", "camera-native");
+    assert.deepEqual(preview.refusals, []);
+    assert.equal(preview.counts.identicalFiles, 1);
+    assert.equal(preview.counts.conflicts, 1);
+    assert.equal(preview.counts.conflictCopies, 1);
+    assert.equal(preview.counts.localOnlyFiles, 1);
+    assert.equal(preview.counts.remoteOnlyFiles, 1);
+    assert.equal(preview.counts.uploads, 1);
+    assert.equal(preview.counts.downloads, 1);
+
+    await documents.startFolderConversion("camera", "camera-native", preview.planHash);
+    const record = await documents.folderMigrationStatus("camera");
+    assert.equal(record?.phase, "committed");
+    assert.equal(record?.from.storageBackend, "virtual");
+    assert.equal(record?.to.storageBackend, "native");
+    const folder = (await documents.status()).folders.find(value => value.id === "camera")!;
+    assert.equal(folder.storageBackend, "native");
+
+    // A crash after rebind but before the committed record is written must be
+    // promoted from the native binding without re-copying or losing cleanup.
+    const crypto = await deriveUntrustedFolderCrypto("camera", "synthetic-camera-password");
+    try {
+      await saveMigrationRecord(roots.get(folder.storageId)!.storage, { folderKey: crypto.folderKey,
+        randomBytes, record: { format: 1, folderId: "camera", from: { storageBackend: "virtual" },
+          to: { storageBackend: "native", nativeRootId: "camera-native" }, phase: "verifying",
+          startedAtMs: 1, verifiedFiles: 2 } });
+    } finally { crypto.folderKey.fill(0); }
+    assert.equal((await documents.folderMigrationStatus("camera"))?.phase, "committed",
+      "a native binding with a verifying record is promoted after a crash");
+
+    const nativeFiles = roots.get("camera-native")!.files;
+    assert.equal(decoder.decode(nativeFiles.get("identical.txt")!.bytes), "same");
+    assert.equal(decoder.decode(nativeFiles.get("conflict.txt")!.bytes), "local",
+      "the local original keeps its path");
+    assert.equal(decoder.decode(nativeFiles.get("local-only.txt")!.bytes), "local-only");
+    assert.equal(decoder.decode(nativeFiles.get("remote-only.txt")!.bytes), "remote-only");
+    const conflictCopy = [...nativeFiles.keys()].find(name => name.startsWith("conflict.txt.sync-conflict-"))!;
+    assert.ok(conflictCopy, "the remote conflict content is preserved");
+    assert.equal(decoder.decode(nativeFiles.get(conflictCopy)!.bytes), "remote");
+
+    const read = await documents.open(encodeDocumentId("camera", "conflict.txt"), "r");
+    assert.equal(decoder.decode(await documents.read(read, 0, 5)), "local");
+    await documents.release(read);
+    assert.equal((await documents.providerStat(encodeDocumentId("camera", "conflict.txt"))).id,
+      encodeDocumentId("camera", "conflict.txt"));
+    assert.equal((await documents.providerStat(identicalId)).id, identicalId);
+    assert.equal((await documents.providerStat(conflictId)).id, conflictId);
+
+    await assert.rejects(documents.cancelFolderConversion("camera"), /already completed/);
+    assert.equal((await documents.folderMigrationStatus("camera"))?.phase, "committed",
+      "cancelling a completed conversion must not clear its cleanup record");
+    const outcome = await documents.finalizeFolderMigration("camera", true);
+    assert.equal(outcome.kind, "encrypted-removed");
+    assert.ok(nativeFiles.has("conflict.txt"), "cleanup never deletes the user's directory");
+    assert.equal((await documents.providerStat(conflictId)).id, conflictId);
+  } finally { await documents.close(); }
+});
+
+test("a changed target invalidates the confirmed conversion plan", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-stale-plan-fixture", deviceCounterId: "29", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const encoder = new TextEncoder();
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    await documents.create(encodeDocumentId("camera", ""), "remote.txt", false);
+    const target = await openStorage("camera-native");
+    await target.initializeReplica({ adoptExisting: true });
+    const preview = await documents.folderConversionPreview("camera", "camera-native");
+    const bytes = encoder.encode("changed after preview");
+    const sink = await target.createSink("later.txt", bytes.length);
+    await sink.write(0, bytes);
+    await sink.commit();
+    await assert.rejects(documents.startFolderConversion("camera", "camera-native", preview.planHash),
+      /changed since the preview|preview again/i);
+    assert.equal((await documents.status()).folders.find(value => value.id === "camera")!.storageBackend,
+      undefined, "a stale confirmation never switches the binding");
+  } finally { await documents.close(); }
+});
+
+test("an open document blocks the conversion preview", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-open-document-fixture", deviceCounterId: "30", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    const fileId = (await documents.create(encodeDocumentId("camera", ""), "open.txt", false)).id;
+    const handle = await documents.open(fileId, "w");
+    await assert.rejects(documents.folderConversionPreview("camera", "camera-native"),
+      /Close this folder's open documents/);
+    await documents.release(handle, true);
+  } finally { await documents.close(); }
+});
+
+test("a failed conversion leaves the virtual binding and index authoritative", async () => {
+  const base = memoryDocumentStorage();
+  const baseOpen = base.openStorage;
+  const openStorage = async (id: string) => {
+    const storage = await baseOpen(id);
+    if (id !== "camera-native") return storage;
+    return { ...storage, createSink: async (path: string, size: number) => {
+      if (path === "remote-only.txt") throw new Error("simulated destination failure");
+      return storage.createSink(path, size);
+    } };
+  };
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-rollback-fixture", deviceCounterId: "31", openStorage,
+    profile: await baseOpen("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const encoder = new TextEncoder();
+  const writeVirtual = async (path: string, text: string) => {
+    const fileId = (await documents.create(encodeDocumentId("camera", ""), path, false)).id;
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, encoder.encode(text));
+    await documents.flush(handle);
+    await documents.release(handle);
+  };
+  const writeNative = async (storage: Awaited<ReturnType<typeof baseOpen>>, path: string, text: string) => {
+    const bytes = encoder.encode(text);
+    const sink = await storage.createSink(path, bytes.length);
+    await sink.write(0, bytes);
+    await sink.commit();
+  };
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    await writeVirtual("remote-only.txt", "remote-only");
+    const target = await baseOpen("camera-native");
+    await target.initializeReplica({ adoptExisting: true });
+    await writeNative(target, "local-only.txt", "local-only");
+    const preview = await documents.folderConversionPreview("camera", "camera-native");
+    await assert.rejects(documents.startFolderConversion("camera", "camera-native", preview.planHash),
+      /simulated destination failure/);
+    const folder = (await documents.status()).folders.find(value => value.id === "camera")!;
+    assert.notEqual(folder.storageBackend, "native", "the old binding remains authoritative");
+    assert.equal(await documents.folderMigrationStatus("camera"), null, "the failed record is cleared");
+    assert.equal((await documents.providerStat(encodeDocumentId("camera", "remote-only.txt"))).id,
+      encodeDocumentId("camera", "remote-only.txt"), "the virtual index was not tombstoned");
   } finally { await documents.close(); }
 });

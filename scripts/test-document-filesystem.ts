@@ -1736,3 +1736,36 @@ test("Local-scoped stat and open work for files that are available locally", asy
     assert.equal((await documents.providerStat(fileId)).available, true);
   } finally { await documents.close(); }
 });
+
+test("a case collision during folder opening is retained in status without aborting initialization", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const options = async () => ({
+    profileId: "case-open-fixture", deviceCounterId: "77", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async (value: string) => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  let documents = createDocumentFilesystem(await options());
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "case", label: "Case", password: "case-password",
+      storageBackend: "native", nativeRootId: "case-native" });
+    await documents.close();
+    const content = await openStorage("case-native");
+    for (const [path, text] of [["Photos/a.txt", "a"], ["photos/b.txt", "b"]] as const) {
+      const bytes = new TextEncoder().encode(text);
+      const sink = await content.createSink(path, bytes.length);
+      await sink.write(0, bytes);
+      await sink.commit();
+    }
+    documents = createDocumentFilesystem(await options());
+    await documents.initialize();
+    const folder = (await documents.status()).folders.find(value => value.id === "case")!;
+    assert.ok(folder.caseCollision?.length, "the open-time collision is retained in folder status");
+    assert.match(folder.error ?? "", /case-insensitive/i);
+    assert.doesNotMatch(folder.error ?? "", /Photos|photos/,
+      "the status error stays path-free; paths live in caseCollision");
+  } finally { await documents.close(); }
+});

@@ -124,7 +124,7 @@ const main = async (): Promise<void> => {
     {
       name: "Storage backend migration",
       command: process.execPath,
-      args: ["--experimental-strip-types", "--test", "scripts/test-folder-migration.ts"],
+      args: ["--experimental-strip-types", "--test", "scripts/test-folder-migration.ts", "scripts/test-folder-conversion.ts"],
     },
     {
       name: "Folder network and power policy",

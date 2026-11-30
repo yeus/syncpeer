@@ -1,6 +1,7 @@
 import type { createReplicaController, ReplicaState } from "./replicaControl.js";
 import type { LocalFolderReplica } from "./replicaIndex.js";
 import type { LocalReleaseRecord } from "./folderRetention.js";
+import { CaseCollisionError } from "./pathCaseCollisions.js";
 
 export interface FolderRegistration {
   id: string;
@@ -24,6 +25,7 @@ export interface FolderRegistration {
 export interface RegisteredFolderState extends FolderRegistration {
   phase: ReplicaState["phase"] | "opening";
   error?: string;
+  caseCollision?: ReplicaState["caseCollision"];
 }
 
 export interface OpenedFolder {
@@ -139,7 +141,9 @@ export function createFolderRegistry(dependencies: {
       entry.unsubscribe = opened.replica.subscribe(state => { entry.state = state; notify(); });
     } catch (error) {
       entry.state = shutdown.signal.aborted && !entry.opened ? { phase: "closed" }
-        : { phase: "error", error: error instanceof Error ? error.message : String(error) }; notify();
+        : { phase: "error", error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof CaseCollisionError ? { caseCollision: error.collisions } : {}) };
+      notify();
       throw error;
     }
   };

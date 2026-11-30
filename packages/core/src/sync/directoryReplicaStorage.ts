@@ -1,5 +1,6 @@
 import type { ReplicaStorage } from "./replicaStorage.js";
 import type { ReplicaByteStorage } from "./replicaByteStorage.js";
+import type { CaseSensitivity } from "./pathCaseCollisions.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
 import { knownIndexPaths, planBulkLoss, type BulkLossPlan, type BulkLossPolicy } from "./replicaBulkLoss.js";
 
@@ -25,6 +26,9 @@ export function createDirectoryReplicaStorage(bytes: ReplicaByteStorage, options
   /** Explicit confirmation for a scan that would withdraw an unusual number of files. */
   confirmBulkLoss?: (plan: BulkLossPlan) => Promise<boolean>;
   bulkLossPolicy?: BulkLossPolicy;
+  /** Required for native plaintext folders; the encrypted backend is separate. */
+  caseSensitivity: CaseSensitivity;
+  caseSensitivityAssumed?: boolean;
 }): ReplicaStorage {
   const inspect = async <T>(operation: () => Promise<T>): Promise<T> => {
     await options.checkHealth();
@@ -39,6 +43,8 @@ export function createDirectoryReplicaStorage(bytes: ReplicaByteStorage, options
     }
   };
   return {
+    caseSensitivity: options.caseSensitivity,
+    caseSensitivityAssumed: options.caseSensitivityAssumed === true,
     withLock: operation => options.withLock(async () => { await options.checkHealth(); return operation(); }),
     loadIndex: options.loadIndex,
     saveIndex: index => inspect(() => options.saveIndex(index)),

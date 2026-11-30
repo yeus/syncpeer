@@ -10,6 +10,10 @@ export const replicaContentSignature = (file: BepFileInfo): string => JSON.strin
   blocks: (withEmptyFileBlock(file).blocks ?? []).map(block => [String(block.offset), block.size, Array.from(block.hash)]),
 });
 
+/** The one conflict-copy naming rule shared by receive and backend conversion. */
+export const replicaConflictName = (path: string, loser: BepFileInfo): string =>
+  `${path}.sync-conflict-${bytesToHex(sha256(new TextEncoder().encode(replicaContentSignature(loser)))).slice(0, 20)}`;
+
 export function planReplicaMerge(local: BepFileInfo | undefined, remote: BepFileInfo): {
   action: "keep" | "receive" | "merge";
   winner: BepFileInfo;
@@ -39,8 +43,7 @@ export function planReplicaMerge(local: BepFileInfo | undefined, remote: BepFile
   const version = mergeVersionVectors(local.version!, remote.version);
   const winner = { ...chosen, version };
   if (localSignature === remoteSignature || loser.deleted) return { action: "merge", winner, source };
-  const suffix = bytesToHex(sha256(new TextEncoder().encode(replicaContentSignature(loser)))).slice(0, 20);
   return { action: "merge", winner, source,
-    conflict: { ...loser, name: `${loser.name}.sync-conflict-${suffix}`, version },
+    conflict: { ...loser, name: replicaConflictName(loser.name, loser), version },
   };
 }

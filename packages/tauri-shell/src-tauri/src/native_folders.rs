@@ -14,6 +14,64 @@ use std::path::{Path, PathBuf};
 const FORMAT: u32 = 1;
 const MAX_PATH_BYTES: usize = 4096;
 const MAP_FILE: &str = "native-folders.json";
+const CASE_PROBE_PREFIX: &str = ".syncpeer-case-probe-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaseSensitivity {
+    Sensitive,
+    Insensitive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseSensitivityReport {
+    pub case_sensitivity: CaseSensitivity,
+    pub assumed: bool,
+}
+
+/// Probe the selected directory with one temporary mixed-case file.
+/// The caller caches the result for the app process; every path is removed
+/// before the report is returned, and cleanup failure is an error, never a
+/// silent residue.
+pub fn probe_case_sensitivity(path: &Path) -> Result<CaseSensitivityReport, String> {
+    let mut random = [0u8; 8];
+    getrandom::getrandom(&mut random)
+        .map_err(|_| "Could not generate a case-sensitivity probe name.".to_string())?;
+    let suffix = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let name = format!("{CASE_PROBE_PREFIX}A{suffix}");
+    let alternate = format!("{CASE_PROBE_PREFIX}a{suffix}");
+    let probe = path.join(&name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options
+        .open(&probe)
+        .map_err(|error| format!("Could not create a case-sensitivity probe: {error}"))?;
+    let written = file
+        .write_all(b"syncpeer case sensitivity probe")
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let result = match written {
+        Ok(()) => match fs::symlink_metadata(path.join(&alternate)) {
+            Ok(_) => CaseSensitivity::Insensitive,
+            Err(error) if error.kind() == ErrorKind::NotFound => CaseSensitivity::Sensitive,
+            Err(_) => {
+                let _ = fs::remove_file(&probe);
+                return Ok(CaseSensitivityReport {
+                    case_sensitivity: CaseSensitivity::Insensitive,
+                    assumed: true,
+                });
+            }
+        },
+        Err(error) => {
+            let _ = fs::remove_file(&probe);
+            return Err(format!("Could not write the case-sensitivity probe: {error}"));
+        }
+    };
+    fs::remove_file(&probe)
+        .map_err(|error| format!("Could not remove the case-sensitivity probe: {error}"))?;
+    Ok(CaseSensitivityReport { case_sensitivity: result, assumed: false })
+}
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct NativeFolderMap {
@@ -226,6 +284,20 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(temp.path(), &link).unwrap();
         assert!(validate_selection(&link.to_string_lossy(), &app).is_err());
+    }
+
+    #[test]
+    fn case_probe_is_cleaned_up_and_reports_platform_behavior() {
+        let temp = tempfile::tempdir().unwrap();
+        let report = probe_case_sensitivity(temp.path()).unwrap();
+        assert!(temp
+            .path()
+            .read_dir()
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(CASE_PROBE_PREFIX)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(report.case_sensitivity, CaseSensitivity::Sensitive);
+        assert!(!report.assumed);
     }
 
     #[test]

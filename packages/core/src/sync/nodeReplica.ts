@@ -1,6 +1,6 @@
 import { open, mkdir, rmdir, utimes, lstat, rm } from "node:fs/promises";
 import { constants } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { assertNoSymlinks, createNodeFolderSyncStorage, listNodeReplicaEntries, safePath } from "./nodeFolderStorage.js";
 import { createFolderReplica } from "./replicaStorage.js";
@@ -9,8 +9,37 @@ import { defaultFolderSyncPolicy } from "./folderSync.js";
 import { createReplicaController } from "./replicaControl.js";
 import { loadSqliteReplicaIndex, saveSqliteReplicaIndex, migrateReplicaMetadata } from "./nodeReplicaMetadata.js";
 import type { NodeFolderSyncStorageOptions } from "./nodeFolderStorage.js";
+import type { CaseSensitivityReport } from "./pathCaseCollisions.js";
 
 const hashBytes = (bytes: Uint8Array) => new Uint8Array(createHash("sha256").update(bytes).digest());
+
+/** Probe a CLI/desktop native folder without assuming its filesystem semantics. */
+export async function probeNodeCaseSensitivity(root: string): Promise<CaseSensitivityReport> {
+  const suffix = randomBytes(8).toString("hex");
+  const name = `.syncpeer-case-probe-A${suffix}`;
+  const alternate = `.syncpeer-case-probe-a${suffix}`;
+  const probe = path.join(root, name);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(probe, "wx");
+    await handle.writeFile("syncpeer case sensitivity probe");
+    await handle.sync();
+    await handle.close(); handle = undefined;
+    let result: CaseSensitivityReport["caseSensitivity"] = "insensitive";
+    let assumed = false;
+    try { await lstat(path.join(root, alternate)); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") result = "sensitive";
+      else assumed = true;
+    }
+    try { await rm(probe, { force: true }); } catch { assumed = true; }
+    return { caseSensitivity: result, assumed };
+  } catch {
+    await handle?.close().catch(() => undefined);
+    try { await rm(probe, { force: true }); } catch { /* best effort */ }
+    return { caseSensitivity: "insensitive", assumed: true };
+  }
+}
 
 const syncEntry = async (filename: string) => {
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -77,7 +106,10 @@ export async function createNodeFolderReplica(rootPath: string, deviceCounterId:
       return bytes;
     } finally { await file.close(); }
   };
+  const caseSensitivity = await probeNodeCaseSensitivity(root);
   return createReplicaController(createFolderReplica({
+    caseSensitivity: caseSensitivity.caseSensitivity,
+    caseSensitivityAssumed: caseSensitivity.assumed,
     withLock: async operation => {
       await checkHealth();
       return storage.withLock!(async () => { await checkHealth(); return operation(); });

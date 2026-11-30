@@ -3,6 +3,8 @@ import { BEP_MAX_BLOCK_SIZE } from "../core/protocol/blockLimits.js";
 import { advanceVersionVector } from "../core/protocol/versionVector.js";
 import { equalHash, validateBlockPlan } from "../transfer/blockReuse.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
+import { CaseCollisionError, caseCollisionPairs, caseCollisionPairsBetween,
+  uniqueCaseCollisions, type CaseSensitivity } from "./pathCaseCollisions.js";
 
 export interface ReplicaEntry {
   path: string;
@@ -45,6 +47,12 @@ export interface LocalFolderReplica {
   scan: () => Promise<BepFileInfo[]>;
   /** Authenticated committed index without taking the replica mutation lock. */
   publishedFiles?: () => Promise<BepFileInfo[]>;
+  /** Published-index read that remains valid while the folder is paused. */
+  publishedFilesWhilePaused?: () => Promise<BepFileInfo[]>;
+  /** True when a file publication is durable but not yet committed to the index. */
+  hasPendingPublication?: () => Promise<boolean>;
+  /** Pending-publication check that remains valid while the folder is paused. */
+  hasPendingPublicationWhilePaused?: () => Promise<boolean>;
   /** Only for locally captured, already authenticated block descriptors. */
   readCapturedBlock?: ReplicaBlockReader;
   readBlock: ReplicaBlockReader;
@@ -127,9 +135,25 @@ export async function scanReplicaIndex(
   previous: ReplicaIndex | null,
   hash: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>,
   signal?: AbortSignal,
+  caseSensitivity?: CaseSensitivity,
 ): Promise<ReplicaIndex> {
   signal?.throwIfAborted();
   const entries = entryMap(await source.listEntries());
+  if (caseSensitivity === "insensitive") {
+    const localPaths = [...entries.keys()];
+    const previousPaths = [
+      ...Object.keys(previous?.files ?? {}),
+      ...(previous?.pending ? [previous.pending.name] : []),
+    ].filter(path => !isInternalReplicaPath(path));
+    const collisions = uniqueCaseCollisions([
+      ...caseCollisionPairs(localPaths),
+      ...caseCollisionPairs(previousPaths),
+      ...caseCollisionPairsBetween(localPaths, previousPaths),
+    ]);
+    if (collisions.length) {
+      throw new CaseCollisionError("Folder scan found case-insensitive paths", collisions);
+    }
+  }
   const files: ReplicaIndex["files"] = Object.create(null);
   for (const [name, entry] of Object.entries(previous?.files ?? {})) {
     assertReplicaPath(name);

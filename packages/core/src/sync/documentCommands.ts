@@ -374,6 +374,13 @@ const commandHandlers: Record<string, CommandHandler> = {
   attachDownloads: ({ documents, text }) => documents.attachDownloads(text("id")),
   nativeBulkLossPreview: ({ documents, text }) => documents.nativeBulkLossPreview(text("id")),
   folderMigrationStatus: ({ documents, text }) => documents.folderMigrationStatus(text("id")),
+  folderConversionPreview: ({ documents, text }) =>
+    documents.folderConversionPreview(text("id"), text("nativeRootId")),
+  startFolderConversion: ({ documents, text, command }) => {
+    if (command.confirm !== true) throw new Error("Confirm the conversion plan first.");
+    return documents.startFolderConversion(text("id"), text("nativeRootId"), text("planHash"));
+  },
+  cancelFolderConversion: ({ documents, text }) => documents.cancelFolderConversion(text("id")),
   finalizeFolderMigration: ({ documents, text, command }) =>
     documents.finalizeFolderMigration(text("id"), command.confirm === true),
   confirmNativeBulkLoss: ({ documents, text }) => documents.confirmNativeBulkLoss(text("id")),

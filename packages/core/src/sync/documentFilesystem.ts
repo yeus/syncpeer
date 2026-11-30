@@ -11,6 +11,8 @@ import { createDirectoryReplicaStorage } from "./directoryReplicaStorage.js";
 import { createEncryptedReplicaIndexStorage } from "./encryptedReplicaPersistence.js";
 import { createEncryptedMigrationDestination } from "./encryptedMigrationDestination.js";
 import { planFolderMigration, runFolderMigration, type FolderStorageBinding } from "./folderMigration.js";
+import { planFolderConversion } from "./folderConversion.js";
+import { CaseCollisionError } from "./pathCaseCollisions.js";
 import { createFolderReplica } from "./replicaStorage.js";
 import { createReplicaController } from "./replicaControl.js";
 import { createReplicaFileSource } from "./replicaFileSource.js";
@@ -116,6 +118,8 @@ interface DocumentRuntime {
   readonly storage: Map<string, NativeFs>;
   /** Plaintext content stores for native-backed folders; the private store owns their metadata. */
   readonly content: Map<string, NativeFs>;
+  /** Backend case capability reported by native content stores. */
+  readonly caseSensitivity: Map<string, { caseSensitivity: "sensitive" | "insensitive"; assumed: boolean }>;
   readonly folderKeys: Map<string, Uint8Array>;
   readonly handles: Map<number, DocumentHandle>;
   readonly stalePreviewGrants: Map<string, number>;
@@ -305,6 +309,7 @@ const revokeAccess = async (runtime: DocumentRuntime): Promise<void> => {
   runtime.stalePreviewGrants.clear();
   runtime.bulkLossConfirmations.clear();
   runtime.initialMergeConfirmations.clear();
+  runtime.caseSensitivity.clear();
   const pending = [...runtime.handles.values()]; runtime.handles.clear();
   const results = await Promise.allSettled(pending.map(handle => handle.writer?.close()));
   const settingsResult = await Promise.allSettled([runtime.settingsFolder?.close()]);
@@ -442,6 +447,8 @@ const createFolderStorageBackend = (
     mayAdoptExisting: async () => runtime.initialMergeConfirmations.has(folder.id),
   });
   return createDirectoryReplicaStorage(content, {
+    caseSensitivity: content.caseSensitivity ?? "insensitive",
+    caseSensitivityAssumed: content.caseSensitivityAssumed ?? true,
     loadIndex: index.loadIndex, saveIndex: index.saveIndex, withLock: privateBytes.withLock,
     checkHealth: content.checkHealth,
     archive: async path => { await createArchiveVersion(runtime, folder, content)(path, path); },
@@ -503,6 +510,7 @@ const makeFolderClose = (
   } finally {
     folderKey.fill(0); runtime.folderKeys.delete(folder.storageId);
     runtime.storage.delete(folder.storageId); runtime.content.delete(folder.storageId);
+    runtime.caseSensitivity.delete(folder.storageId);
   }
 };
 
@@ -518,7 +526,12 @@ const openFolderRuntime = async (
     ? await openNativeContent(runtime, folder).catch(async (error: unknown) => { await bytes.close(); throw error; })
     : undefined;
   try {
-    if (content) runtime.content.set(folder.storageId, content);
+    if (content) {
+      runtime.content.set(folder.storageId, content);
+      runtime.caseSensitivity.set(folder.storageId, {
+        caseSensitivity: content.caseSensitivity, assumed: content.caseSensitivityAssumed,
+      });
+    }
     const backend = createFolderStorageBackend(runtime, folder, bytes, crypto.folderKey);
     const replica = createReplicaController(createFolderReplica(backend, runtime.options.deviceCounterId, sha256));
     await replica.scan();
@@ -557,7 +570,9 @@ const openRegisteredFolders = async (runtime: DocumentRuntime): Promise<void> =>
   }
   if (runtime.vault.status().phase === "unlocked") {
     for (const folder of runtime.registry.getState()) {
-      if (!folder.browseOnly && await runtime.vault.folderPassword(folder.id)) await runtime.registry.open(folder.id);
+      if (folder.browseOnly || !await runtime.vault.folderPassword(folder.id)) continue;
+      try { await runtime.registry.open(folder.id); }
+      catch (error) { if (!(error instanceof CaseCollisionError)) throw error; }
     }
   }
 };
@@ -567,7 +582,16 @@ const documentStatus = async (runtime: DocumentRuntime) => {
   const snapshot = vault.phase === "unlocked" ? await runtime.configs.status() : null;
   return {
     vault,
-    folders: snapshot?.folders ?? [],
+    folders: (snapshot?.folders ?? []).map(folder => {
+      const state = runtime.registry?.getState().find(value => value.id === folder.id);
+      const capability = runtime.caseSensitivity.get(folder.storageId);
+      return {
+        ...folder,
+        ...(state?.error ? { error: state.error } : {}),
+        ...(state?.caseCollision ? { caseCollision: state.caseCollision } : {}),
+        ...(capability ?? {}),
+      };
+    }),
     pendingLocalReleases: snapshot?.pendingLocalReleases.map(record => record.kind === "safe"
       ? record.proposal.folderId : record.exception.folderId) ?? [],
     recoveryIssues: [...runtime.recoveryIssues.values()].flat(),
@@ -866,6 +890,150 @@ const openBackendAdapter = async (
   };
 };
 
+const conversionFolderContext = async (runtime: DocumentRuntime, folderId: string, targetRootId: string) => {
+  const registry = requireUnlockedRegistry(runtime);
+  const folder = registry.getState().find(value => value.id === folderId);
+  if (!folder) throw new Error("Document folder is unavailable.");
+  if (folder.storageBackend === "native") throw new Error("This folder already uses a local directory.");
+  if (folder.browseOnly) throw new Error("Reattach local storage before converting this folder.");
+  if (!targetRootId.trim()) throw new Error("Choose an existing local directory.");
+  if (targetRootId === folder.storageId) throw new Error("The selected directory is not a separate folder root.");
+  if (registry.getState().some(value => value.id !== folderId && value.storageBackend === "native" &&
+    value.nativeRootId === targetRootId)) {
+    throw new Error("This directory is already used by another folder.");
+  }
+  if ([...runtime.handles.values()].some(handle => decodeDocumentId(handle.documentId).folderId === folderId)) {
+    throw new Error("Close this folder's open documents before converting it.");
+  }
+  const replica = registry.getReplica(folderId), privateBytes = runtime.storage.get(folder.storageId);
+  const key = runtime.folderKeys.get(folder.storageId);
+  if (!replica?.publishedFiles || !privateBytes || !key) throw new Error("Folder storage is not open.");
+  return { registry, folder, replica, privateBytes, key };
+};
+
+const assertNoPendingConversion = async (privateBytes: NativeFs, key: Uint8Array) => {
+  const record = await loadMigrationRecord(privateBytes, key);
+  if (record) {
+    throw new Error(record.phase === "committed"
+      ? "This folder already has a completed storage migration; finish it before converting again."
+      : "A storage conversion is interrupted; cancel it before starting again.");
+  }
+};
+
+const folderConversionPreviewAction = async (runtime: DocumentRuntime, folderId: string, targetRootId: string) => {
+  const { replica, privateBytes, key } = await conversionFolderContext(runtime, folderId, targetRootId);
+  await assertNoPendingConversion(privateBytes, key);
+  if (await replica.hasPendingPublication?.()) {
+    throw new Error("Resolve the unfinished file publication before converting.");
+  }
+  const target = await runtime.options.openStorage(targetRootId);
+  try {
+    await target.checkHealth();
+    const plan = await planFolderConversion({
+      folderId, from: { storageBackend: "virtual" },
+      to: { storageBackend: "native", nativeRootId: targetRootId },
+      remoteFiles: await replica.publishedFiles!(),
+      source: target,
+      hash: sha256,
+      availableBytes: await runtime.options.availableBytes?.() ?? null,
+      caseSensitivity: target.caseSensitivity,
+    });
+    return { planHash: plan.planHash, counts: plan.counts, refusals: plan.refusals };
+  } finally { await target.close(); }
+};
+
+const startFolderConversionAction = async (runtime: DocumentRuntime, folderId: string,
+  targetRootId: string, planHash: string) => {
+  const { registry, replica, privateBytes, key } = await conversionFolderContext(runtime, folderId, targetRootId);
+  await assertNoPendingConversion(privateBytes, key);
+  const folder = registry.getState().find(value => value.id === folderId)!;
+  const currentRecordStore = () => {
+    const bytes = runtime.storage.get(folder.storageId), currentKey = runtime.folderKeys.get(folder.storageId);
+    if (!bytes || !currentKey) throw new Error("Folder storage is not open.");
+    return { bytes, key: currentKey };
+  };
+  let paused = false, rebound = false, target: NativeFs | undefined;
+  let source: Awaited<ReturnType<typeof openBackendAdapter>> | undefined;
+  try {
+    await registry.pause(folderId);
+    paused = true;
+    target = await runtime.options.openStorage(targetRootId);
+    await target.initializeReplica({ adoptExisting: true });
+    await target.checkHealth();
+    if (!replica.publishedFilesWhilePaused || !replica.hasPendingPublicationWhilePaused) {
+      throw new Error("Folder storage does not support conversion reads.");
+    }
+    const plan = await planFolderConversion({
+      folderId, from: { storageBackend: "virtual" },
+      to: { storageBackend: "native", nativeRootId: targetRootId },
+      remoteFiles: await replica.publishedFilesWhilePaused(),
+      source: target,
+      hash: sha256,
+      pendingPublication: await replica.hasPendingPublicationWhilePaused(),
+      availableBytes: await runtime.options.availableBytes?.() ?? null,
+      caseSensitivity: target.caseSensitivity,
+    });
+    if (plan.planHash !== planHash) {
+      throw new Error("The folder changed since the preview. Run the preview again before confirming.");
+    }
+    if (plan.refusals.length) throw new Error(plan.refusals[0]);
+    source = await openBackendAdapter(runtime, folder, { storageBackend: "virtual" });
+    const record = await runFolderMigration({
+      plan, source: source.adapter, destination: target,
+      hash: sha256, commitOnSuccess: false,
+      saveRecord: value => saveMigrationRecord(privateBytes, { folderKey: key,
+        randomBytes: runtime.options.randomBytes, record: value }),
+    });
+    try {
+      await registry.rebind(folderId, { storageBackend: "native", nativeRootId: targetRootId });
+      rebound = true;
+      paused = false;
+    } catch (error) {
+      await registry.rebind(folderId, {}).catch(() => undefined);
+      try { await clearMigrationRecord(currentRecordStore().bytes); } catch { /* Best effort after rollback. */ }
+      throw error;
+    }
+    const committed = currentRecordStore();
+    await saveMigrationRecord(committed.bytes, { folderKey: committed.key,
+      randomBytes: runtime.options.randomBytes, record: { ...record, phase: "committed" } });
+    return documentStatus(runtime);
+  } catch (error) {
+    if (!rebound) {
+      if (paused) await registry.resume(folderId).catch(() => undefined);
+      try { await clearMigrationRecord(currentRecordStore().bytes); } catch { /* Best effort before retry. */ }
+    }
+    throw error;
+  } finally {
+    await source?.close();
+    await target?.close();
+  }
+};
+
+const cancelFolderConversionAction = async (runtime: DocumentRuntime, id: string) => {
+  const registry = requireUnlockedRegistry(runtime);
+  const folder = registry.getState().find(value => value.id === id);
+  if (!folder) throw new Error("Document folder is unavailable.");
+  const bytes = runtime.storage.get(folder.storageId), key = runtime.folderKeys.get(folder.storageId);
+  if (!bytes || !key) throw new Error("Folder storage is not open.");
+  const record = await loadMigrationRecord(bytes, key);
+  if (!record) return false;
+  if (record.from.storageBackend !== "virtual" || record.to.storageBackend !== "native") {
+    throw new Error("This interrupted storage migration is not an existing-directory conversion.");
+  }
+  const current: FolderStorageBinding = folder.storageBackend === "native" && folder.nativeRootId
+    ? { storageBackend: "native", nativeRootId: folder.nativeRootId } : { storageBackend: "virtual" };
+  if (JSON.stringify(current) === JSON.stringify(record.to)) {
+    if (record.phase !== "committed") {
+      await saveMigrationRecord(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes,
+        record: { ...record, phase: "committed" } });
+    }
+    throw new Error("The conversion already completed; finish the storage cleanup instead.");
+  }
+  if (record.phase === "committed") throw new Error("The storage record does not match this folder.");
+  await clearMigrationRecord(bytes);
+  return true;
+};
+
 const migrateFolderBackendAction = async (runtime: DocumentRuntime, folderId: string,
   target: StorageTarget) => {
   const registry = requireUnlockedRegistry(runtime);
@@ -908,7 +1076,14 @@ const folderMigrationStatusAction = async (runtime: DocumentRuntime, id: string)
   if (!folder) throw new Error("Document folder is unavailable.");
   const bytes = runtime.storage.get(folder.storageId), key = runtime.folderKeys.get(folder.storageId);
   if (!bytes || !key) return null;
-  return loadMigrationRecord(bytes, key);
+  let record = await loadMigrationRecord(bytes, key);
+  const current: FolderStorageBinding = folder.storageBackend === "native" && folder.nativeRootId
+    ? { storageBackend: "native", nativeRootId: folder.nativeRootId } : { storageBackend: "virtual" };
+  if (record?.phase === "verifying" && JSON.stringify(current) === JSON.stringify(record.to)) {
+    record = { ...record, phase: "committed" };
+    await saveMigrationRecord(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes, record });
+  }
+  return record;
 };
 
 /**
@@ -2349,6 +2524,12 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
   confirmNativeBulkLoss: (id: string) => runQueued(runtime, () => confirmNativeBulkLossAction(runtime, id)),
   migrateFolderBackend: (id: string, target: StorageTarget) =>
     runQueued(runtime, () => migrateFolderBackendAction(runtime, id, target)),
+  folderConversionPreview: (id: string, nativeRootId: string) =>
+    runQueued(runtime, () => folderConversionPreviewAction(runtime, id, nativeRootId), "publishedRead"),
+  startFolderConversion: (id: string, nativeRootId: string, planHash: string) =>
+    runQueued(runtime, () => startFolderConversionAction(runtime, id, nativeRootId, planHash)),
+  cancelFolderConversion: (id: string) =>
+    runQueued(runtime, () => cancelFolderConversionAction(runtime, id)),
   detachDownloads: (id: string) => runQueued(runtime, () => detachDownloadsAction(runtime, id)),
   sessionSharedFolders: (remoteDeviceId: string) => {
     const queuedAt = Date.now();
@@ -2524,6 +2705,7 @@ export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => 
     configs: undefined as unknown as ReturnType<typeof createFolderRegistryStorage>,
     storage: new Map(),
     content: new Map(),
+    caseSensitivity: new Map(),
     folderKeys: new Map(),
     handles: new Map(),
     recoveryIssues: new Map(),

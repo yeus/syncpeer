@@ -42,6 +42,8 @@ export { changesSessionConfiguration, dispatchDocumentCommand,
 export { createDocumentCache } from "./sync/documentCache.js";
 export { createEncryptedScratch } from "./sync/encryptedScratch.js";
 export { createNativeFilesystem } from "./sync/nativeFilesystem.js";
+export { CaseCollisionError, caseSensitivityReportOf, conservativeCaseSensitivityReport } from "./sync/pathCaseCollisions.js";
+export type { CaseSensitivity, CaseSensitivityReport } from "./sync/pathCaseCollisions.js";
 export type { NativeFilesystemRequest } from "./sync/nativeFilesystem.js";
 export { saveEncryptedReplicaIndex, loadEncryptedReplicaIndex } from "./sync/encryptedReplicaPersistence.js";
 export { createEncryptedReplicaStorage } from "./sync/encryptedReplicaStorage.js";
@@ -49,6 +51,9 @@ export type { ReplicaByteStorage } from "./sync/replicaByteStorage.js";
 export { createDirectoryReplicaStorage } from "./sync/directoryReplicaStorage.js";
 export { planFolderMigration, runFolderMigration } from "./sync/folderMigration.js";
 export type { FolderStorageBinding, MigrationRecord, MigrationPlan } from "./sync/folderMigration.js";
+export { classifyFolderConversion, planFolderConversion } from "./sync/folderConversion.js";
+export type { ConversionCounts, ConversionPlan } from "./sync/folderConversion.js";
+export { replicaConflictName } from "./sync/replicaMerge.js";
 export { createEncryptedMigrationDestination } from "./sync/encryptedMigrationDestination.js";
 export { planBulkLoss, defaultBulkLossPolicy, knownIndexPaths } from "./sync/replicaBulkLoss.js";
 export type { BulkLossPlan, BulkLossPolicy } from "./sync/replicaBulkLoss.js";

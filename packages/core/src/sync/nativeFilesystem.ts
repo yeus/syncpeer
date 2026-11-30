@@ -1,6 +1,7 @@
 import type { ReplicaEntry } from "./replicaIndex.js";
 import type { FileDownloadSink } from "../transfer/stream.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
+import { caseSensitivityReportOf } from "./pathCaseCollisions.js";
 
 /** Byte-storage command contract; no keys or plaintext metadata cross this boundary. */
 export type NativeFilesystemRequest =
@@ -53,7 +54,10 @@ export async function createNativeFilesystem(
   request: (request: NativeFilesystemRequest) => Promise<unknown>,
   rootPath: string,
   binary?: NativeFilesystemBinaryIo,
+  caseSensitivity?: unknown,
 ) {
+  // Callers that cannot establish a capability get conservative case checks.
+  const sensitivity = caseSensitivityReportOf(caseSensitivity);
   // Core declares private metadata; native storage packs the opaque bytes into SQLite.
   // File content, scratch data, and archived versions continue to use file storage.
   const rootId = handle(await request({ operation: "register", rootPath, metadataPrefixes: [
@@ -98,6 +102,8 @@ export async function createNativeFilesystem(
     });
   };
   return {
+    caseSensitivity: sensitivity.caseSensitivity,
+    caseSensitivityAssumed: sensitivity.assumed,
     close,
     backupMetadata: async () => {
       const filename = await run({ operation: "backupMetadata", rootId });

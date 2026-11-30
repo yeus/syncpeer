@@ -1,5 +1,5 @@
 import type { BepFileInfo } from "../core/protocol/bep.js";
-import { isInternalReplicaPath } from "./replicaPaths.js";
+import { isInternalReplicaPath, parentDirectories } from "./replicaPaths.js";
 
 /** Where a folder's content bytes live. The private index is shared by both. */
 export type FolderStorageBinding =
@@ -18,6 +18,8 @@ export interface MigrationRecord {
 
 export interface MigrationFile {
   path: string;
+  /** Source path when the destination path differs, such as a conflict copy. */
+  sourcePath?: string;
   size: number;
   modifiedMs: number;
   blocks: readonly { offset: number; size: number; hash: Uint8Array }[];
@@ -46,11 +48,6 @@ export interface MigrationPlan {
 
 const bindingKey = (binding: FolderStorageBinding): string =>
   binding.storageBackend === "native" ? `native:${binding.nativeRootId}` : "virtual";
-
-const parents = (path: string): string[] => {
-  const parts = path.split("/");
-  return parts.slice(0, -1).map((_part, index) => parts.slice(0, index + 1).join("/"));
-};
 
 /**
  * Plan a backend switch without touching either store.
@@ -82,7 +79,7 @@ export const planFolderMigration = (args: {
   for (const info of args.files) {
     const path = info.name;
     if (info.deleted || info.invalid || isInternalReplicaPath(path)) continue;
-    parents(path).forEach(parent => directories.add(parent));
+    parentDirectories(path).forEach(parent => directories.add(parent));
     if (Number(info.type ?? 0) === 1) { directories.add(path); continue; }
     files.push({ path, size: Number(info.size ?? 0),
       modifiedMs: Number(info.modified_s ?? 0) * 1000 + Math.floor(Number(info.modified_ns ?? 0) / 1e6),
@@ -158,6 +155,8 @@ export const runFolderMigration = async (args: {
   destination: MigrationDestination;
   hash: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>;
   saveRecord: (record: MigrationRecord) => Promise<void>;
+  /** Leave the record in "verifying" so the caller can commit after rebind. */
+  commitOnSuccess?: boolean;
   chunkSize?: number;
   signal?: AbortSignal;
 }): Promise<MigrationRecord> => {
@@ -185,8 +184,9 @@ export const runFolderMigration = async (args: {
         for (let offset = 0; offset < file.size; offset += chunkSize) {
           args.signal?.throwIfAborted();
           const size = Math.min(chunkSize, file.size - offset);
-          const bytes = await args.source.readRange(file.path, offset, size);
-          if (bytes.length !== size) throw new Error(`Source file changed during migration: ${file.path}`);
+          const sourcePath = file.sourcePath ?? file.path;
+          const bytes = await args.source.readRange(sourcePath, offset, size);
+          if (bytes.length !== size) throw new Error(`Source file changed during migration: ${sourcePath}`);
           await sink.write(offset, bytes);
         }
         await sink.commit();
@@ -198,7 +198,9 @@ export const runFolderMigration = async (args: {
   }
   record.phase = "verifying";
   await args.saveRecord({ ...record });
-  record.phase = "committed";
-  await args.saveRecord({ ...record });
+  if (args.commitOnSuccess !== false) {
+    record.phase = "committed";
+    await args.saveRecord({ ...record });
+  }
   return record;
 };

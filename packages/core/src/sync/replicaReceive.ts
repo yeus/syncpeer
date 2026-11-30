@@ -5,6 +5,8 @@ import { planReplicaMerge, replicaContentSignature } from "./replicaMerge.js";
 import { compareVersionVectors } from "./folderSync.js";
 import type { ReplicaBlockReader, ReplicaIndex, ReplicaSource } from "./replicaIndex.js";
 import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
+import { CaseCollisionError, caseCollisionPairs, caseCollisionPairsBetween,
+  uniqueCaseCollisions, type CaseSensitivity } from "./pathCaseCollisions.js";
 
 export interface ReplicaDestination extends ReplicaSource {
   createSink: (file: BepFileInfo) => Promise<FileDownloadSink>;
@@ -40,7 +42,41 @@ export async function receiveReplicaFiles(
   hash: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>,
   coalesceReadRanges = false,
   restoreEvicted = false,
+  caseSensitivity?: CaseSensitivity,
 ): Promise<boolean> {
+  const files = remoteFiles.map(normalizeInfo).sort((a, b) => {
+    if (!!a.deleted !== !!b.deleted) return a.deleted ? 1 : -1;
+    return a.deleted ? b.name.length - a.name.length : a.name.length - b.name.length;
+  });
+  if (caseSensitivity === "insensitive") {
+    // Plan the whole batch before the first write. Conflict names are derived
+    // from the same merge rule that execution will use.
+    const localEntries = (await storage.listEntries())
+      .map(entry => entry.path).filter(path => !isInternalReplicaPath(path));
+    const indexPath = Object.keys(previous.files).filter(path => !isInternalReplicaPath(path));
+    const incoming = files.filter(remote => !isInternalReplicaPath(remote.name)).map(remote => remote.name);
+    const conflicts: string[] = [];
+    for (const remote of files) {
+      if (remote.invalid && !remote.deleted) continue;
+      const plan = planReplicaMerge(previous.files[remote.name]?.info, remote);
+      if (plan.conflict) {
+        if (plan.conflict.type === 1) throw new Error("Directory conflict requires resolution.");
+        conflicts.push(plan.conflict.name);
+      }
+    }
+    const projected = [...incoming, ...conflicts];
+    const collisions = uniqueCaseCollisions([
+      ...caseCollisionPairs(localEntries),
+      ...caseCollisionPairs(indexPath),
+      ...caseCollisionPairs(projected),
+      ...caseCollisionPairsBetween(localEntries, indexPath),
+      ...caseCollisionPairsBetween(localEntries, projected),
+      ...caseCollisionPairsBetween(indexPath, projected),
+    ]);
+    if (collisions.length) {
+      throw new CaseCollisionError("Incoming update contains case-insensitive paths", collisions);
+    }
+  }
   const index: ReplicaIndex = { ...previous, files: Object.assign(Object.create(null), previous.files) };
   let changed = false;
   const install = async (info: BepFileInfo, sourceInfo: BepFileInfo, source: "local" | "remote") => {
@@ -90,10 +126,6 @@ export async function receiveReplicaFiles(
     await storage.saveIndex(index);
     changed = true;
   };
-  const files = remoteFiles.map(normalizeInfo).sort((a, b) => {
-    if (!!a.deleted !== !!b.deleted) return a.deleted ? 1 : -1;
-    return a.deleted ? b.name.length - a.name.length : a.name.length - b.name.length;
-  });
   for (const remote of files) {
     // A peer may withdraw cached bytes and advertise the same version as
     // invalid/unavailable. This is not a deletion or a merge candidate.

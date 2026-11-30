@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createReplicaController } from "../packages/core/dist/sync/replicaControl.js";
+import { CaseCollisionError } from "../packages/core/dist/filesystem.js";
 
 test("shutdown drains local publication and refuses new writes", async () => {
   const release = Promise.withResolvers<void>();
@@ -190,4 +191,31 @@ test("a commit observer failure does not fail completed storage work", async () 
     source: { size: 0, readRange: async () => new Uint8Array() } }), { name: "fixture", size: 0 });
   assert.equal(controller.getState().phase, "idle");
   assert.equal(controller.getState().error, undefined);
+});
+
+test("case collisions persist across a successful scan and clear on a successful receive", async () => {
+  let collision = true;
+  const controller = createReplicaController({
+    scan: async () => [], readBlock: async () => new Uint8Array(),
+    receive: async () => {
+      if (collision) throw new CaseCollisionError("Incoming update contains case-insensitive paths", [
+        { left: "Photos/a.txt", right: "photos/a.txt" },
+      ]);
+      return true;
+    },
+  });
+  await assert.rejects(controller.receive!("fixture-folder", [], async () => new Uint8Array()),
+    /case-insensitive/i);
+  const collisionError = new CaseCollisionError("Incoming update contains case-insensitive paths", [
+    { left: "Photos/a.txt", right: "photos/a.txt" },
+  ]);
+  assert.doesNotMatch(collisionError.message, /Photos|photos/,
+    "collision paths stay in the local status, not the logged error message");
+  assert.deepEqual(collisionError.collisions, [{ left: "Photos/a.txt", right: "photos/a.txt" }]);
+  assert.deepEqual(controller.getState().caseCollision, [{ left: "Photos/a.txt", right: "photos/a.txt" }]);
+  await controller.scan();
+  assert.equal(controller.getState().caseCollision?.length, 1, "a successful scan must not hide the collision");
+  collision = false;
+  await controller.receive!("fixture-folder", [], async () => new Uint8Array());
+  assert.equal(controller.getState().caseCollision, undefined);
 });

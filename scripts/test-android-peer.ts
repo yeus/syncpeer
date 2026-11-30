@@ -285,12 +285,13 @@ const main = async (): Promise<void> => {
   const playbackOnly = process.env.SYNCPEER_ANDROID_PEER_PLAYBACK_ONLY === "1";
   const keepassOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_ONLY === "1";
   const keepassInterruptOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_INTERRUPT_ONLY === "1";
+  const conversionOnly = process.env.SYNCPEER_ANDROID_PEER_CONVERSION_ONLY === "1";
   const passwordStabilityOnly = process.env.SYNCPEER_ANDROID_PEER_PASSWORD_STABILITY_ONLY === "1";
   const connectionOnly = ["CONNECTION_ONLY", "STARTUP_ONLY", "LATENCY_ONLY"]
     .some(flag => process.env["SYNCPEER_ANDROID_PEER_" + flag] === "1");
   const unlockOnly = process.env.SYNCPEER_ANDROID_PEER_UNLOCK_ONLY === "1";
   const requiresEditor = keepassOnly || keepassInterruptOnly || playbackOnly || unlockOnly ||
-    !(approvalOnly || switchApproval || connectionOnly || passwordStabilityOnly);
+    !(approvalOnly || switchApproval || conversionOnly || connectionOnly || passwordStabilityOnly);
   // Host-initiated connections could make acceptance pass without Android
   // dispatching the outbound pairing request.
   const outboundOnly = approvalOnly || switchApproval || discoveryMode !== "direct" ||
@@ -395,6 +396,11 @@ const main = async (): Promise<void> => {
       SYNCPEER_PEER_GUI_URL: fixture.syncGuiUrl,
       SYNCPEER_PEER_API_KEY: fixture.apiKey,
     };
+    if (conversionOnly) {
+      await runPhase("--peer-conversion", env);
+      console.log("Android existing-directory conversion and two-way peer sync passed.");
+      return;
+    }
     if (keepassOnly || keepassInterruptOnly) {
       // The fixture is present before the Syncthing process starts, so the
       // first index scan includes it without racing folder initialization.
@@ -698,7 +704,18 @@ const main = async (): Promise<void> => {
     else process.env.ANDROID_SERIAL = previousSerial;
     if (fixture) await fixture.stop();
     if (secondFixture) await secondFixture.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+    const chmodTree = (target: string) => {
+      try { fs.chmodSync(target, 0o700); } catch { /* Disposable fixture. */ }
+      let entries: fs.Dirent[];
+      try { entries = fs.readdirSync(target, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries) {
+        const child = path.join(target, entry.name);
+        if (entry.isDirectory()) chmodTree(child);
+        else { try { fs.chmodSync(child, 0o600); } catch { /* Disposable fixture. */ } }
+      }
+    };
+    try { chmodTree(root); fs.rmSync(root, { recursive: true, force: true }); }
+    catch (error) { console.warn("Disposable Android fixture cleanup was incomplete:", error); }
     releasePeerLock();
   }
 };

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { build, transformWithEsbuild } from "vite";
 import { createOwnedRecoveryKit, encodeDocumentId } from "@syncpeer/core/filesystem";
-import { normalizeDeviceId } from "@syncpeer/core/browser";
+import { defaultFolderSettings, normalizeDeviceId } from "@syncpeer/core/browser";
 import { createBrowserBepSchemaPlugin } from "./vite-plugins/browserBepSchema.mjs";
 import { measureConnectionReadiness, probeServiceReadiness } from "./connection-performance.mjs";
 import { videoFixtureBytes, videoFixtureName } from "./lan-test/video-fixture.mjs";
@@ -828,6 +828,76 @@ const waitForHostDeletion = async (name, timeout = 120_000) => {
   throw new Error(`Host Syncthing folder did not delete ${name}.`);
 };
 
+const waitForAndroidDocumentListed = async (cdp, name, timeout = 120_000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try {
+      const listing = await documentCommand(cdp, { operation: "list", id: `${targetFolderId}/` });
+      if (listing.some(entry => entry.name === name)) return;
+    } catch {
+      // The folder can be reopening while the peer session settles.
+    }
+    await wait(500);
+  }
+  throw new Error(`Android document index did not list ${name}.`);
+};
+
+const waitForAndroidFolderError = async (cdp, pattern, timeout = 120_000) => {
+  const deadline = Date.now() + timeout;
+  let lastError = "";
+  while (Date.now() < deadline) {
+    try {
+      const folder = (await documentCommand(cdp, { operation: "status" })).folders
+        .find(value => value.id === targetFolderId);
+      lastError = folder?.caseCollision?.length
+        ? folder.caseCollision.map(value => `${value.left} / ${value.right}`).join("; ")
+        : folder?.error ?? "";
+      if (folder?.caseCollision?.length || pattern.test(lastError)) return lastError;
+    } catch (error) { lastError = error instanceof Error ? error.message : String(error); }
+    await wait(1_000);
+  }
+  throw new Error(`Android folder did not report the expected collision: ${lastError}`);
+};
+
+const waitForAndroidFileContent = async (cdp, name, expected, timeout = 120_000) => {
+  const deadline = Date.now() + timeout;
+  let lastError = "";
+  while (Date.now() < deadline) {
+    try {
+      const listing = await documentCommand(cdp, { operation: "list", id: `${targetFolderId}/` });
+      if (listing.some(entry => entry.name === name)) {
+        const id = encodeDocumentId(targetFolderId, name);
+        const stat = await documentCommand(cdp, { operation: "stat", id });
+        const handle = await documentCommand(cdp, { operation: "open", id, mode: "r" });
+        try {
+          const encoded = await documentCommand(cdp, { operation: "read", handle, offset: 0,
+            size: stat.size, encoding: "base64" });
+          if (Buffer.from(encoded, "base64").toString("utf8") === expected) return;
+        } finally {
+          await documentCommand(cdp, { operation: "release", handle });
+        }
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+    await wait(500);
+  }
+  throw new Error(`Android did not converge ${name}${lastError ? `: ${lastError}` : ""}.`);
+};
+
+const writeAndroidFile = async (cdp, parentId, name, text) => {
+  const file = await documentCommand(cdp, { operation: "create", id: parentId, name, directory: false });
+  const handle = await documentCommand(cdp, { operation: "open", id: file.id, mode: "w" });
+  try {
+    await documentCommand(cdp, { operation: "write", handle, offset: 0,
+      bytes: [...Buffer.from(text)] });
+    await documentCommand(cdp, { operation: "flush", handle });
+  } finally {
+    await documentCommand(cdp, { operation: "release", handle });
+  }
+  return file.id;
+};
+
 const scanPeerFolder = async () => {
   if (!peerGuiUrl || !peerApiKey) return;
   const response = await fetch(
@@ -865,6 +935,22 @@ const ensurePeerDocumentVault = async (cdp) => {
       passwords: { [targetFolderId]: targetFolderPassword },
     });
   }
+};
+
+const ensureRootFavorite = async (cdp) => {
+  const settings = await documentCommand(cdp, { operation: "profileSettings" });
+  const current = settings.folders[targetFolderId] ?? defaultFolderSettings();
+  if (current.favorites.some(favorite => favorite.kind === "folder" && favorite.path === "" &&
+    favorite.folderId === targetFolderId)) return;
+  await documentCommand(cdp, { operation: "saveProfileSettings", settings: {
+    ...settings,
+    folders: {
+      ...settings.folders,
+      [targetFolderId]: { ...current, favorites: [...current.favorites,
+        { key: `folder:${targetFolderId}:`, folderId: targetFolderId, path: "",
+          name: targetFolderTitle, kind: "folder" }] },
+    },
+  } });
 };
 
 const enableBackgroundSyncOptIn = async (cdp) => {
@@ -1171,6 +1257,231 @@ const runPeerConnectSmoke = async () => {
     console.log(`Android ${discoveryMode} real-peer connection and remote folder index passed.`);
   } finally { cdp.close(); }
 };
+const tapPickerText = async (label, timeout = 20_000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const xml = await captureUiHierarchy("/sdcard/syncpeer-conversion-picker.xml").catch(() => "");
+    const bounds = notificationBounds(xml, label, true) ?? hierarchyTextBounds(xml, label);
+    if (bounds) {
+      runAdb(["shell", "input", "tap", String(bounds.x), String(bounds.y)]);
+      return true;
+    }
+    await wait(500);
+  }
+  return false;
+};
+
+const pushAndroidTextFile = (targetPath, name, text) => {
+  const local = `/tmp/syncpeer-android-push-${process.pid}-${name.replaceAll("/", "-")}`;
+  fs.writeFileSync(local, text);
+  try { runAdb(["push", local, `${targetPath}/${name}`]); }
+  finally { fs.rmSync(local, { force: true }); }
+};
+
+const pickSafFolderNamed = async (cdp, folderName) => {
+  await cdp.evaluate(`window.__conversionPick = 'pending';
+    window.__TAURI__.core.invoke('syncpeer_android_pick_native_folder')
+      .then(value => { window.__conversionPick = 'ok:' + value; })
+      .catch(error => { window.__conversionPick = 'err:' + (error?.message ?? error); });
+    'started'`);
+  await wait(2_000);
+  // The picker may remember Documents; only navigate when its entry is visible.
+  await tapPickerText("Documents", 4_000);
+  await wait(1_000);
+  if (!await tapPickerText(folderName, 10_000)) {
+    throw new Error(`SAF picker did not show the conversion folder ${folderName}.`);
+  }
+  await wait(1_000);
+  if (!await tapPickerText("USE THIS FOLDER")) throw new Error("SAF picker did not offer 'Use this folder'.");
+  await wait(1_000);
+  await tapPickerText("ALLOW");
+  await wait(1_000);
+  const picked = await cdp.evaluate("String(window.__conversionPick)");
+  if (!picked.startsWith("ok:")) throw new Error(`SAF selection failed: ${picked}`);
+  return `native:${picked.slice(3)}`;
+};
+
+/**
+ * Convert the already-paired virtual folder to a pre-populated native directory,
+ * then prove local->host and host->local synchronization, restart persistence,
+ * overlap refusal and explicit cleanup.
+ */
+const runPeerConversionSmoke = async () => {
+  if (!peerHostFolder) throw new Error("Conversion acceptance requires the disposable host folder.");
+  const cdp = await launchAndroidApp(true);
+  try {
+    await ensurePeerDocumentVault(cdp);
+    if (!await openAndroidConnection(cdp)) throw new Error("Android real-peer connection did not open.");
+    await ensureRootFavorite(cdp);
+    await openAndroidFolder(cdp, false);
+    await waitForAndroidDocumentListed(cdp, targetFileName);
+
+    runAdb(["shell", "rm -rf /sdcard/Documents/syncpeer-conv-*"]);
+    const targetName = `syncpeer-conv-${Date.now().toString(36)}`;
+    const targetPath = `/sdcard/Documents/${targetName}`;
+    runAdb(["shell", "mkdir", "-p", targetPath]);
+    const pushTargetFile = (name, text) => {
+      const local = `/tmp/syncpeer-conversion-${process.pid}-${name.replaceAll("/", "-")}`;
+      fs.writeFileSync(local, text);
+      try { runAdb(["push", local, `${targetPath}/${name}`]); }
+      finally { fs.rmSync(local, { force: true }); }
+    };
+    pushTargetFile(targetFileName, "local conflict\n");
+    pushTargetFile("local-only.txt", "local only\n");
+    pushTargetFile("same.txt", "same\n");
+    const nativeRootId = await pickSafFolderNamed(cdp, targetName);
+
+    // Open documents must block the preview before any destination is touched.
+    // The valid root isolates the refusal to the open handle; the later preview
+    // succeeds after the handle is released.
+    const openDocumentId = encodeDocumentId(targetFolderId, targetFileName);
+    const openHandle = await documentCommand(cdp, { operation: "open", id: openDocumentId, mode: "r" });
+    let openRefused = false;
+    try {
+      await documentCommand(cdp, { operation: "folderConversionPreview", id: targetFolderId, nativeRootId });
+    } catch {
+      openRefused = true;
+    } finally {
+      await documentCommand(cdp, { operation: "release", handle: openHandle });
+    }
+    if (!openRefused) throw new Error("An open document did not block the conversion preview.");
+
+    // Add one file identical on both sides and one remote-only file.
+    fs.writeFileSync(`${peerHostFolder}/same.txt`, "same\n");
+    fs.writeFileSync(`${peerHostFolder}/remote-only.txt`, "remote only\n");
+    await scanPeerFolder();
+    await waitForAndroidDocumentListed(cdp, "same.txt");
+    await waitForAndroidDocumentListed(cdp, "remote-only.txt");
+
+    const preview = await documentCommand(cdp, { operation: "folderConversionPreview", id: targetFolderId,
+      nativeRootId });
+    if (preview.refusals.length) throw new Error(`Conversion preview refused: ${preview.refusals[0]}`);
+    if (preview.counts.identicalFiles < 1 || preview.counts.conflicts < 1 ||
+      preview.counts.uploads < 1 || preview.counts.downloads < 1) {
+      throw new Error(`Conversion preview has unexpected counts: ${JSON.stringify(preview.counts)}`);
+    }
+    await documentCommand(cdp, { operation: "startFolderConversion", id: targetFolderId, nativeRootId,
+      planHash: preview.planHash, confirm: true });
+    const folder = (await documentCommand(cdp, { operation: "status" })).folders
+      .find(value => value.id === targetFolderId);
+    if (folder?.storageBackend !== "native") throw new Error("Conversion did not rebind the folder to native storage.");
+    const record = await documentCommand(cdp, { operation: "folderMigrationStatus", id: targetFolderId });
+    if (record?.phase !== "committed") throw new Error("Conversion did not commit the migration record.");
+
+    const readTarget = name => runAdb(["shell", "cat", `${targetPath}/${name}`]).trim();
+    if (readTarget(targetFileName) !== "local conflict") throw new Error("The local conflict original was replaced.");
+    if (readTarget("local-only.txt") !== "local only") throw new Error("A local-only file was not adopted.");
+    if (readTarget("remote-only.txt") !== "remote only") throw new Error("A remote-only file was not copied.");
+    if (readTarget("same.txt") !== "same") throw new Error("An identical file changed content.");
+    const conflictCopy = runAdb(["shell", "ls", targetPath]).split("\n")
+      .find(name => name.startsWith(`${targetFileName}.sync-conflict-`));
+    if (!conflictCopy) throw new Error("The remote conflict version was not preserved.");
+    if (runAdb(["shell", "cat", `${targetPath}/${conflictCopy}`]).trim() !== "encrypted LAN secret") {
+      throw new Error("The conflict copy does not contain the remote content.");
+    }
+    await waitForAndroidFileContent(cdp, targetFileName, "local conflict\n");
+
+    await writeAndroidFile(cdp, encodeDocumentId(targetFolderId, ""), "from-android.txt", "from android\n");
+    await waitForHostFile("from-android.txt", "from android\n");
+    fs.writeFileSync(`${peerHostFolder}/from-host.txt`, "from host\n");
+    await scanPeerFolder();
+    await waitForAndroidFileContent(cdp, "from-host.txt", "from host\n");
+
+    cdp.close();
+    let restarted = await launchAndroidApp(true);
+    try {
+      await ensurePeerDocumentVault(restarted);
+      await openAndroidConnection(restarted);
+      const restartedFolder = (await documentCommand(restarted, { operation: "status" })).folders
+        .find(value => value.id === targetFolderId);
+      if (restartedFolder?.storageBackend !== "native") throw new Error("The native binding did not survive restart.");
+      await waitForAndroidFileContent(restarted, "from-host.txt", "from host\n");
+
+      // A real SAF target with photos/a.txt must make conversion preview refuse
+      // a virtual folder containing remote Photos/a.txt.
+      await documentCommand(restarted, { operation: "register", id: "case-preview",
+        label: "Case preview", password: targetFolderPassword });
+      const caseRootId = encodeDocumentId("case-preview", "");
+      const caseDirectory = await documentCommand(restarted, { operation: "create", id: caseRootId,
+        name: "Photos", directory: true });
+      const caseFile = await documentCommand(restarted, { operation: "create", id: caseDirectory.id,
+        name: "a.txt", directory: false });
+      const caseHandle = await documentCommand(restarted, { operation: "open", id: caseFile.id, mode: "w" });
+      try {
+        await documentCommand(restarted, { operation: "write", handle: caseHandle, offset: 0,
+          bytes: [...Buffer.from("remote case preview\n")] });
+        await documentCommand(restarted, { operation: "flush", handle: caseHandle });
+      } finally { await documentCommand(restarted, { operation: "release", handle: caseHandle }); }
+      const previewName = `syncpeer-case-preview-${Date.now().toString(36)}`;
+      const previewPath = `/sdcard/Documents/${previewName}`;
+      runAdb(["shell", "mkdir", "-p", `${previewPath}/photos`]);
+      pushAndroidTextFile(previewPath, "photos/a.txt", "local case preview\n");
+      const previewRoot = await pickSafFolderNamed(restarted, previewName);
+      const preview = await documentCommand(restarted, { operation: "folderConversionPreview",
+        id: "case-preview", nativeRootId: previewRoot });
+      if (!preview.refusals.some(refusal => /case-insensitive/i.test(refusal))) {
+        throw new Error(`Conversion preview accepted a real /sdcard case collision: ${JSON.stringify(preview)}`);
+      }
+      await tauriInvoke(restarted, "syncpeer_native_folder_root", {
+        request: { action: "forget", folderId: previewRoot.slice("native:".length) },
+      }).catch(() => undefined);
+
+      // Real /sdcard case collision: local photos/a.txt vs remote Photos/a.txt.
+      runAdb(["shell", "mkdir", "-p", `${targetPath}/photos`]);
+      pushTargetFile("photos/a.txt", "local case collision\n");
+      fs.mkdirSync(`${peerHostFolder}/Photos`, { recursive: true });
+      fs.writeFileSync(`${peerHostFolder}/Photos/a.txt`, "remote case collision\n");
+      await scanPeerFolder();
+      restarted.close();
+      restarted = await launchAndroidApp(true);
+      await ensurePeerDocumentVault(restarted);
+      await openAndroidConnection(restarted);
+      try { await openAndroidFolder(restarted, false); }
+      catch { /* The folder may already be open or reporting the collision. */ }
+      await waitForAndroidFolderError(restarted, /case-insensitive/i);
+      if (runAdb(["shell", "cat", `${targetPath}/photos/a.txt`]).trim() !== "local case collision") {
+        throw new Error("The local-only differently-cased file was overwritten.");
+      }
+      if (runAdb(["shell", "find", targetPath, "-name", "a.txt"]).split("\n")
+        .some(path => path.endsWith("/Photos/a.txt"))) {
+        throw new Error("The colliding remote path was written on the case-insensitive backend.");
+      }
+
+      let overlapRefused = false;
+      try {
+        await documentCommand(restarted, { operation: "register", id: "conversion-overlap",
+          label: "Conversion overlap", password: targetFolderPassword, storageBackend: "native", nativeRootId });
+      } catch {
+        overlapRefused = true;
+      }
+      if (!overlapRefused) throw new Error("A second folder accepted the same native root.");
+      if ((await documentCommand(restarted, { operation: "status" })).folders
+        .some(value => value.id === "conversion-overlap")) {
+        throw new Error("The rejected overlap folder was persisted.");
+      }
+      const outcome = await documentCommand(restarted, { operation: "finalizeFolderMigration",
+        id: targetFolderId, confirm: true });
+      if (outcome?.kind !== "encrypted-removed") throw new Error("Explicit cleanup did not remove the old virtual copy.");
+      if (await documentCommand(restarted, { operation: "folderMigrationStatus", id: targetFolderId }) !== null) {
+        throw new Error("The completed migration record was not cleared.");
+      }
+      if (runAdb(["shell", "cat", `${targetPath}/from-host.txt`]).trim() !== "from host") {
+        throw new Error("Cleanup deleted the user's native directory.");
+      }
+      // A revoked/unmounted native root must fail closed after conversion.
+      runAdb(["shell", "rm", "-rf", targetPath]);
+      let missingTargetRefused = false;
+      try {
+        await documentCommand(restarted, { operation: "nativeBulkLossPreview", id: targetFolderId });
+      } catch {
+        missingTargetRefused = true;
+      }
+      if (!missingTargetRefused) throw new Error("A missing native root was treated as an empty folder.");
+    } finally { restarted.close(); }
+    console.log("Android existing-directory conversion, conflict preservation, two-way peer sync, restart, case-collision refusal, overlap refusal and cleanup passed.");
+  } finally { cdp.close(); }
+};
+
 /** Cold-relaunch acceptance: verify startup connects without any UI "Connect" action. */
 const runPeerStartupAutoConnect = async () => {
   if (!serverDeviceId) throw new Error("Startup reconnect requires a synthetic server peer.");
@@ -4340,6 +4651,10 @@ const main = async () => {
     return;
   }
 
+  if (hasArgument("--peer-conversion")) {
+    await runPeerConversionSmoke();
+    return;
+  }
   if (hasArgument("--peer-connect-smoke")) {
     await runPeerConnectSmoke();
     return;

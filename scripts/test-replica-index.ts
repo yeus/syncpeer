@@ -444,3 +444,31 @@ test("legacy empty replica metadata matches Syncthing's authenticated empty bloc
   assert.equal(planReplicaMerge(legacy, remote).action, "keep");
   assert.equal(planReplicaMerge(remote, legacy).action, "keep");
 });
+
+test("case-insensitive replica scans refuse before hashing or rewriting the index", async () => {
+  const source = {
+    listEntries: async () => [
+      { path: "Photos/a.txt", type: "file" as const, size: 1, modifiedMs: 1, revision: "a" },
+      { path: "photos/b.txt", type: "file" as const, size: 1, modifiedMs: 1, revision: "b" },
+    ],
+    readRange: async (_path: string, _offset: number, size: number) => new Uint8Array(size),
+  };
+  await assert.rejects(scanReplicaIndex(source, "1", null, sha256, undefined, "insensitive"),
+    /case-insensitive/i);
+  const sensitive = await scanReplicaIndex(source, "1", null, sha256, undefined, "sensitive");
+  assert.deepEqual(sensitive.files && Object.keys(sensitive.files).sort(), ["Photos/a.txt", "photos/b.txt"]);
+});
+
+test("case-insensitive scan includes a pending publication in the collision guard", async () => {
+  const pending: BepFileInfo = {
+    name: "Photos/a.txt", type: 0, size: 1, blocks: [], modified_s: 1, modified_ns: 0,
+    version: { counters: [{ id: "1", value: "1" }] },
+  };
+  const previous: ReplicaIndex = { format: 1, sequence: 1, files: {}, pending };
+  const source = {
+    listEntries: async () => [{ path: "photos/b.txt", type: "file" as const, size: 1, modifiedMs: 1, revision: "b" }],
+    readRange: async (_path: string, _offset: number, size: number) => new Uint8Array(size),
+  };
+  await assert.rejects(scanReplicaIndex(source, "1", previous, sha256, undefined, "insensitive"),
+    /case-insensitive/i);
+});

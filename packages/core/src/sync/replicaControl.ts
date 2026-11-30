@@ -1,8 +1,11 @@
 import type { LocalFolderReplica } from "./replicaIndex.js";
+import { CaseCollisionError, type CaseCollisionPair } from "./pathCaseCollisions.js";
 
 export interface ReplicaState {
   phase: "idle" | "scanning" | "syncing" | "pausing" | "paused" | "resuming" | "error" | "closing" | "closed";
   error?: string;
+  /** Persists after a retry until a successful receive or explicit resolution. */
+  caseCollision?: CaseCollisionPair[];
 }
 
 /** Stop new work immediately; let already admitted storage operations finish safely. */
@@ -15,6 +18,7 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
   let stopped = false;
   let closeTask: Promise<void> | undefined;
   let error: string | undefined;
+  let collision: CaseCollisionPair[] | undefined;
   let transition: Promise<void> | undefined;
   let transitionTarget: boolean | undefined;
   const active = new Map<symbol, "scanning" | "syncing">();
@@ -29,6 +33,7 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
       active.size ? ([...active.values()].includes("syncing") ? "syncing" : "scanning") :
         error ? "error" : "idle",
     ...(error ? { error } : {}),
+    ...(collision ? { caseCollision: collision } : {}),
   });
   const notify = () => {
     for (const listener of listeners) {
@@ -36,7 +41,8 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
       try { listener(getState()); } catch { /* Other subscribers still receive the state. */ }
     }
   };
-  const run = async <T>(phase: "scanning" | "syncing", operation: () => Promise<T>): Promise<T> => {
+  const run = async <T>(phase: "scanning" | "syncing", operation: () => Promise<T>,
+    clearCollision = false): Promise<T> => {
     if (stopped) throw new Error("Folder replica is closed.");
     if (paused) throw new Error("Folder synchronization is paused.");
     const token = Symbol();
@@ -45,9 +51,11 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
     try {
       const result = await operation();
       error = undefined;
+      if (clearCollision) collision = undefined;
       return result;
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
+      if (failure instanceof CaseCollisionError) collision = failure.collisions;
       throw failure;
     } finally {
       active.delete(token);
@@ -75,8 +83,15 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
   };
   return {
     scan: () => run("scanning", replica.scan),
+    ...(replica.hasPendingPublication ? {
+      hasPendingPublication: () => run("scanning", replica.hasPendingPublication!),
+      hasPendingPublicationWhilePaused: () => replica.hasPendingPublication!(),
+    } : {}),
     readBlock: ((...args) => run("syncing", () => replica.readBlock(...args))) as LocalFolderReplica["readBlock"],
-    ...(replica.publishedFiles ? { publishedFiles: () => run("scanning", replica.publishedFiles!) } : {}),
+    ...(replica.publishedFiles ? {
+      publishedFiles: () => run("scanning", replica.publishedFiles!),
+      publishedFilesWhilePaused: () => replica.publishedFiles!(),
+    } : {}),
     ...(replica.readCapturedBlock ? {
       readCapturedBlock: ((...args) => run("syncing", () => replica.readCapturedBlock!(...args))) as NonNullable<LocalFolderReplica["readCapturedBlock"]>,
     } : {}),
@@ -84,12 +99,12 @@ export function createReplicaController(replica: LocalFolderReplica, settings?: 
       const changed = await replica.receive!(...args);
       if (changed) committed("received");
       return changed;
-    })) as NonNullable<LocalFolderReplica["receive"]> } : {}),
+    }, true)) as NonNullable<LocalFolderReplica["receive"]> } : {}),
     ...(replica.rehydrateCachedFile ? { rehydrateCachedFile: ((...args) => run("syncing", async () => {
       const restored = await replica.rehydrateCachedFile!(...args);
       if (restored) committed("received");
       return restored;
-    })) as NonNullable<LocalFolderReplica["rehydrateCachedFile"]> } : {}),
+    }, true)) as NonNullable<LocalFolderReplica["rehydrateCachedFile"]> } : {}),
     ...(replica.edit ? { edit: ((...args) => run("syncing", async () => {
       const result = await replica.edit!(...args);
       committed("local");

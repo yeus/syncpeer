@@ -49,7 +49,7 @@ export type {
 export { downloadRemoteFile } from "./transfer/download.js";
 export { createNodeFileDownloadSink } from "./transfer/nodeStorage.js";
 export { createNodeFolderSyncStorage } from "./sync/nodeFolderStorage.js";
-export { createNodeFolderReplica } from "./sync/nodeReplica.js";
+export { createNodeFolderReplica, probeNodeCaseSensitivity } from "./sync/nodeReplica.js";
 export { versionCounterId } from "./core/protocol/versionVector.js";
 export type { NodeFolderSyncStorage, NodeFolderSyncStorageOptions } from "./sync/nodeFolderStorage.js";
 export type { FileDownloadSink } from "./transfer/stream.js";

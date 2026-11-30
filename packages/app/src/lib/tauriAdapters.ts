@@ -13,8 +13,9 @@ import type {
 } from "@syncpeer/core/browser";
 import { createNativeDiscoveryFetch, createServiceSessionRpcClient } from "@syncpeer/core/browser";
 import { addPluginListener } from "@tauri-apps/api/core";
-import { changesSessionConfiguration, createDocumentCache, createDocumentFilesystem,
-  createNativeFilesystem, dispatchDocumentCommandWithSessionConfiguration } from "@syncpeer/core/filesystem";
+import { caseSensitivityReportOf, changesSessionConfiguration, createDocumentCache, createDocumentFilesystem,
+  createNativeFilesystem, dispatchDocumentCommandWithSessionConfiguration,
+  type CaseSensitivityReport } from "@syncpeer/core/filesystem";
 import { detectRuntimeEnvironment, detectRuntimePlatform, type RuntimePlatform } from "./runtimeInfo.ts";
 import { createWorkerPasswordKdf } from "./passwordKdf.ts";
 import { sanitizeDiagnosticArtifact, sanitizeDiagnosticText } from "../../../shared/modules/diagnosticSanitizer.ts";
@@ -372,6 +373,7 @@ class TauriAdapters {
   private configurationRevision = 0;
   private readonly sessionConfigurationListeners = new Set<() => void>();
   private documentsOwner: Promise<ReturnType<typeof createDocumentFilesystem>> | undefined;
+  private readonly nativeCaseSensitivity = new Map<string, CaseSensitivityReport>();
   /** Trust roster from the vault; only membership commands may change it. */
   private ownedDevicesCache: Awaited<
     ReturnType<NonNullable<SyncpeerPlatformAdapter["ownedDevices"]>>
@@ -390,7 +392,7 @@ class TauriAdapters {
     return this.invoke<T>(command, args);
   };
 
-  private nativeStorage(rootPath: string) {
+  private nativeStorage(rootPath: string, caseSensitivity?: CaseSensitivityReport) {
     return createNativeFilesystem(
       request => this.invokeWithLogging("syncpeer_replica_storage", { request }), rootPath, {
         read: async ({ rootId, path, offset, size }) => rawBytes(
@@ -415,7 +417,22 @@ class TauriAdapters {
         writeFiles: async ({ rootId, files }) => {
           await this.invokeWithLogging("syncpeer_replica_storage_write_files_binary", nativeWriteFilesRequest(rootId, files));
         },
-      });
+      }, caseSensitivity);
+  }
+
+  private async nativeFolderCaseSensitivity(storageId: string): Promise<CaseSensitivityReport> {
+    const cached = this.nativeCaseSensitivity.get(storageId);
+    if (cached) return cached;
+    let report: CaseSensitivityReport;
+    try {
+      report = caseSensitivityReportOf(await this.invokeWithLogging(
+        "syncpeer_native_folder_case_sensitivity",
+        { request: { folderId: nativeRootIdOf(storageId) } }));
+    } catch {
+      report = caseSensitivityReportOf(undefined);
+    }
+    this.nativeCaseSensitivity.set(storageId, report);
+    return report;
   }
 
   private invalidateSessionConfiguration() {
@@ -433,7 +450,13 @@ class TauriAdapters {
           request: { action: "resolve", folderId: nativeRootIdOf(storageId) } })
         : this.invokeWithLogging<string>("syncpeer_profile_storage_root",
           { request: { profileId: "documents", storageId } });
-      const storage = async (storageId: string) => this.nativeStorage(await root(storageId));
+      const storage = async (storageId: string) => {
+        const rootPath = await root(storageId);
+        const caseSensitivity = isNativeRootId(storageId)
+          ? await this.nativeFolderCaseSensitivity(storageId)
+          : { caseSensitivity: "sensitive" as const, assumed: false };
+        return this.nativeStorage(rootPath, caseSensitivity);
+      };
       const deviceId = await this.invokeWithLogging<string>("syncpeer_get_default_device_id");
       let counter = 0xcbf29ce484222325n;
       for (const byte of new TextEncoder().encode(deviceId)) {

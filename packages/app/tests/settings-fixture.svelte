@@ -27,6 +27,8 @@
   let diagnosticsCopied = $state(false);
   let generationLoggerBroken = $state(false);
   let biometricStatusChecks = $state(0);
+  let conversionRefusal = $state(false);
+  let caseWarning = $state(false);
   let calls = $state<Record<string, unknown>[]>([]);
   let profile = $state({ ...defaultProfileSettings(), folders: {
     photos: { ...defaultFolderSettings(), ignorePatterns: ["photos-only"] },
@@ -39,7 +41,10 @@
     record(request);
     switch (request.operation) {
       case "status": return { vault: { phase, personalSpaceEnabled }, folders: [
-        { id: "photos", label: "Photos", downloads: true },
+        { id: "photos", label: "Photos", downloads: true,
+          ...(caseWarning ? { caseSensitivity: "insensitive", caseSensitivityAssumed: true, phase: "error",
+            caseCollision: [{ left: "Photos/a.txt", right: "photos/a.txt" }],
+            error: "Incoming update contains case-insensitive paths: Photos/a.txt / photos/a.txt." } : {}) },
         { id: "documents", label: "Documents", downloads: true },
       ], pendingLocalReleases: [] } as T;
       case "profileSettings": return profile as T;
@@ -54,6 +59,15 @@
         { id: "synthetic-conflict", deviceId: "synthetic-device", value: "documents-only-conflict" },
       ] }] } as T;
       case "localReleaseHistory": return [] as T;
+      case "folderConversionPreview": return { planHash: "synthetic-conversion-plan",
+        counts: { localEntries: 4, remoteEntries: 3, identicalFiles: 1, identicalDirectories: 0,
+          conflicts: 1, localOnlyFiles: 1, localOnlyDirectories: 0, uploads: 1,
+          remoteOnlyFiles: 1, remoteOnlyDirectories: 0, downloads: 1, resurrects: 0,
+          conflictCopies: 1, preparedConflictCopies: 0, unavailableRemote: 0,
+          directoriesToCreate: 0, requiredBytes: 17 },
+        refusals: conversionRefusal ? ["Synthetic conversion refusal"] : [] } as T;
+      case "startFolderConversion": break;
+      case "folderMigrationStatus": return null as T;
       case "saveProfileSettings": profile = request.settings as typeof profile; break;
       case "savePersonalSpaceSetting": minimumCopies = (request.value as { minimumCopies: number }).minimumCopies; break;
       case "upgradeToPersonalSpace": phase = "unlocked"; personalSpaceEnabled = true; break;
@@ -72,6 +86,8 @@
 <button data-testid="reset-local-name-fixture" onclick={() => {
   app.connection.deviceName = ""; app.ui.deviceNameConfirmed = false;
 }}>Reset device name fixture</button>
+<button data-testid="conversion-refusal-fixture" onclick={() => { conversionRefusal = true; }}>Refuse conversion fixture</button>
+<button data-testid="case-warning-fixture" onclick={() => { caseWarning = true; }}>Case collision warning fixture</button>
 <output data-testid={diagnosticsCopied ? "synthetic-diagnostics-copied" : "synthetic-diagnostics-idle"} hidden></output>
 <output data-testid="calls" hidden>{JSON.stringify(calls)}</output>
 <output data-testid="synthetic-biometric-status-checks" hidden>{biometricStatusChecks}</output>
@@ -121,6 +137,12 @@
     onSavePassword={async id => { record({ operation: "saveFolderPassword", folderId: id, password }); folderLocked = false; }}
     onClearPassword={async id => { password = ""; folderLocked = true; record({ operation: "clearFolderPassword", folderId: id }); }}
     onImport={async () => {}} onMigrate={async (id, target) => { record({ operation: "migrate", folderId: id, target }); }}
+    nativeFolderMode="picker" chooseNativeFolder={async () => "synthetic-native-root"}
+    forgetNativeFolder={async nativeRootId => {
+      document.body.dataset.forgotRoot = nativeRootId;
+      record({ operation: "forgetNativeFolder", nativeRootId });
+    }}
+    onMigrateBackend={async (id, target) => { record({ operation: "migrateBackend", folderId: id, target }); }}
     onRelease={async () => {}} onSettingsSaved={() => {}} />
 {:else if page === "onboarding"}
   <PersonalSpaceOnboarding mode="create" enableInputDiagnostics suggestedName="synthetic-device" initialDeviceName=""

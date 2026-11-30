@@ -7,6 +7,7 @@ import {
   createEncryptedReplicaIndexStorage,
   createFolderReplica,
   deriveUntrustedFolderCrypto,
+  replicaConflictName,
 } from "@syncpeer/core/filesystem";
 import type { BepFileInfo } from "@syncpeer/core/filesystem";
 import { memoryReplicaStorage } from "./lan-test/replica-storage.ts";
@@ -22,7 +23,7 @@ const fileInfo = (name: string, bytes: Uint8Array, counter: number): BepFileInfo
 
 const syntheticBytes = (size: number) => Uint8Array.from({ length: size }, (_, index) => index % 251);
 
-const nativeFolder = async () => {
+const nativeFolder = async (caseSensitivity: "sensitive" | "insensitive" = "sensitive") => {
   const content = memoryReplicaStorage();
   const privateStore = memoryReplicaStorage();
   const archived: string[] = [];
@@ -32,6 +33,7 @@ const nativeFolder = async () => {
     hasContentEntries: async () => content.files.size > 0,
   });
   const storage = createDirectoryReplicaStorage(content.storage, {
+    caseSensitivity,
     loadIndex: index.loadIndex, saveIndex: index.saveIndex,
     withLock: async operation => operation(), checkHealth: async () => {},
     archive: async path => { archived.push(path); },
@@ -108,6 +110,7 @@ test("directory replica fails closed when the content changes during receive", a
     hasContentEntries: async () => content.files.size > 0,
   });
   const storage = createDirectoryReplicaStorage(racing, {
+    caseSensitivity: "sensitive",
     loadIndex: cryptoIndex.loadIndex, saveIndex: cryptoIndex.saveIndex,
     withLock: async operation => operation(), checkHealth: async () => {},
     archive: async () => {},
@@ -131,6 +134,7 @@ test("directory replica refuses to start without its private index", async () =>
     hasContentEntries: async () => content.files.size > 0,
   });
   const replica = createFolderReplica(createDirectoryReplicaStorage(content.storage, {
+    caseSensitivity: "sensitive",
     loadIndex: index.loadIndex, saveIndex: index.saveIndex,
     withLock: async operation => operation(), checkHealth: async () => {}, archive: async () => {},
   }), "1", sha256);
@@ -153,6 +157,7 @@ test("native bulk loss needs one explicit confirmation before tombstones", async
   let confirmations = 0;
   let confirmed = false;
   const storage = createDirectoryReplicaStorage(content.storage, {
+    caseSensitivity: "sensitive",
     loadIndex: index.loadIndex, saveIndex: index.saveIndex,
     withLock: async operation => operation(), checkHealth: async () => {}, archive: async () => {},
     bulkLossPolicy: { minimumMissing: 2, fractionPercent: 50 },
@@ -209,6 +214,7 @@ test("an unreadable native root fails the scan instead of inferring deletions", 
   });
   let readable = true;
   const storage = createDirectoryReplicaStorage(content.storage, {
+    caseSensitivity: "sensitive",
     loadIndex: index.loadIndex, saveIndex: index.saveIndex,
     withLock: async operation => operation(),
     checkHealth: async () => { if (!readable) throw new Error("Selected folder is unavailable."); },
@@ -241,6 +247,7 @@ test("a remote index without an entry is not a deletion", async () => {
     hasContentEntries: async () => content.files.size > 0,
   });
   const storage = createDirectoryReplicaStorage(content.storage, {
+    caseSensitivity: "sensitive",
     loadIndex: index.loadIndex, saveIndex: index.saveIndex, withLock: async operation => operation(),
     checkHealth: async () => {}, archive: async () => {},
   });
@@ -253,5 +260,135 @@ test("a remote index without an entry is not a deletion", async () => {
   await replica.receive!("synthetic-native-folder", [], async () => assert.fail("no blocks expected"));
   assert.deepEqual((await replica.scan()).filter(info => !info.deleted).map(info => info.name),
     ["local-only.txt"], "Missing remote entries never become local deletions");
+  crypto.folderKey.fill(0);
+});
+
+test("native folders converge both ways after local adoption", async () => {
+  const a = await nativeFolder();
+  const b = await nativeFolder();
+  const bytesA = syntheticBytes(37), bytesB = syntheticBytes(53);
+  const write = (replica: typeof a.replica, name: string, bytes: Uint8Array) =>
+    replica.edit({ method: "write", folderId: "synthetic-native-folder", path: name,
+      expectedVersion: null, modifiedMs: 1000,
+      source: { size: bytes.length, readRange: async (offset, size) => bytes.slice(offset, offset + size) } });
+  await write(a.replica, "from-a.txt", bytesA);
+  await write(b.replica, "from-b.txt", bytesB);
+  const exchange = async (from: typeof a, to: typeof b) => {
+    const files = await from.replica.publishedFiles();
+    await to.replica.receive!("synthetic-native-folder", files, from.replica.readBlock);
+  };
+  await exchange(a, b);
+  await exchange(b, a);
+  for (const side of [a, b]) {
+    assert.deepEqual(side.content.files.get("from-a.txt")?.bytes, bytesA);
+    assert.deepEqual(side.content.files.get("from-b.txt")?.bytes, bytesB);
+  }
+  a.crypto.folderKey.fill(0);
+  b.crypto.folderKey.fill(0);
+});
+
+const writeOutOfBand = async (content: ReturnType<typeof memoryReplicaStorage>, path: string, bytes: Uint8Array) => {
+  const parts = path.split("/");
+  for (let depth = 1; depth < parts.length; depth++) {
+    const parent = parts.slice(0, depth).join("/");
+    if (!content.files.has(parent)) await content.storage.makeDirectory(parent);
+  }
+  const sink = await content.storage.createSink(path, bytes.length);
+  await sink.write(0, bytes);
+  await sink.commit();
+};
+
+test("case-insensitive scan refuses before rewriting the index or creating tombstones", async () => {
+  const { content, crypto, replica } = await nativeFolder("insensitive");
+  await replica.scan();
+  const before = await replica.publishedFiles();
+  await writeOutOfBand(content, "Photos/a.txt", syntheticBytes(3));
+  await writeOutOfBand(content, "photos/b.txt", syntheticBytes(5));
+  const filesBefore = [...content.files.keys()].sort();
+
+  await assert.rejects(replica.scan(), /case-insensitive/i);
+  assert.deepEqual(await replica.publishedFiles(), before);
+  assert.deepEqual([...content.files.keys()].sort(), filesBefore,
+    "the failed scan must not remove or rewrite either local file");
+  crypto.folderKey.fill(0);
+});
+
+test("case-sensitive scan preserves case-distinct paths", async () => {
+  const { content, crypto, replica } = await nativeFolder("sensitive");
+  await replica.scan();
+  await writeOutOfBand(content, "Photos/a.txt", syntheticBytes(3));
+  await writeOutOfBand(content, "photos/b.txt", syntheticBytes(5));
+  const files = await replica.scan();
+  assert.deepEqual(files.filter(file => Number(file.type ?? 0) === 0).map(file => file.name).sort(),
+    ["Photos/a.txt", "photos/b.txt"]);
+  crypto.folderKey.fill(0);
+});
+
+test("case-insensitive receive refuses before writes and leaves the index unchanged", async () => {
+  const { content, crypto, replica } = await nativeFolder("insensitive");
+  await replica.scan();
+  await writeOutOfBand(content, "photos/a.txt", syntheticBytes(3));
+  await replica.scan();
+  const filesBefore = [...content.files.keys()].sort();
+  const indexBefore = await replica.publishedFiles();
+  const remoteBytes = syntheticBytes(7);
+  await assert.rejects(replica.receive!("synthetic-native-folder",
+    [fileInfo("Photos/a.txt", remoteBytes, 2)],
+    async (_path, offset, size) => remoteBytes.slice(offset, offset + size)), /case-insensitive/i);
+  assert.deepEqual([...content.files.keys()].sort(), filesBefore);
+  assert.equal(content.files.has("Photos/a.txt"), false, "the colliding remote path is never written");
+  assert.deepEqual(await replica.publishedFiles(), indexBefore);
+  crypto.folderKey.fill(0);
+});
+
+test("case-sensitive receive accepts case-distinct remote paths", async () => {
+  const { content, crypto, replica } = await nativeFolder("sensitive");
+  await replica.scan();
+  await writeOutOfBand(content, "photos/a.txt", syntheticBytes(3));
+  const remoteBytes = syntheticBytes(7);
+  await replica.receive!("synthetic-native-folder", [fileInfo("Photos/a.txt", remoteBytes, 2)],
+    async (_path, offset, size) => remoteBytes.slice(offset, offset + size));
+  assert.deepEqual(content.files.get("photos/a.txt")?.bytes, syntheticBytes(3));
+  assert.deepEqual(content.files.get("Photos/a.txt")?.bytes, remoteBytes);
+  crypto.folderKey.fill(0);
+});
+
+test("case-insensitive receive refuses a conflict destination that collides only by case", async () => {
+  const { content, crypto, replica } = await nativeFolder("insensitive");
+  await replica.scan();
+  const localBytes = syntheticBytes(4);
+  await replica.edit({ method: "write", folderId: "synthetic-native-folder", path: "a.txt",
+    expectedVersion: null, modifiedMs: 1000,
+    source: { size: localBytes.length, readRange: async (offset, size) => localBytes.slice(offset, offset + size) } });
+  const localInfo = (await replica.publishedFiles()).find(info => info.name === "a.txt")!;
+  const remoteBytes = syntheticBytes(6);
+  const remoteInfo = { ...fileInfo("a.txt", remoteBytes, 2), modified_s: 2000 };
+  const conflictName = replicaConflictName("a.txt", localInfo);
+  await writeOutOfBand(content, conflictName.toUpperCase(), syntheticBytes(2));
+  await replica.scan();
+  const filesBefore = [...content.files.keys()].sort();
+  const indexBefore = await replica.publishedFiles();
+
+  await assert.rejects(replica.receive!("synthetic-native-folder", [remoteInfo],
+    async (_path, offset, size) => remoteBytes.slice(offset, offset + size)), /case-insensitive/i);
+  assert.deepEqual([...content.files.keys()].sort(), filesBefore);
+  assert.equal(content.files.has(conflictName), false, "the lowercase conflict destination is never written");
+  assert.deepEqual(await replica.publishedFiles(), indexBefore);
+  crypto.folderKey.fill(0);
+});
+
+test("case-insensitive local edits refuse before creating a colliding path", async () => {
+  const { content, crypto, replica } = await nativeFolder("insensitive");
+  await replica.scan();
+  await writeOutOfBand(content, "photos/b.txt", syntheticBytes(4));
+  await replica.scan();
+  const before = [...content.files.keys()].sort();
+  const bytes = syntheticBytes(5);
+  await assert.rejects(replica.edit!({ method: "write", folderId: "synthetic-native-folder",
+    path: "Photos/a.txt", expectedVersion: null, modifiedMs: 1000,
+    source: { size: bytes.length, readRange: async (offset, size) => bytes.slice(offset, offset + size) } }),
+  /case-insensitive/i);
+  assert.equal(content.files.has("Photos/a.txt"), false);
+  assert.deepEqual([...content.files.keys()].sort(), before);
   crypto.folderKey.fill(0);
 });

@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { defaultFolderSettings, type PersonalSpaceSettings, type SyncpeerProfileSettings } from "@syncpeer/core/browser";
-  import type { createDocumentFilesystem } from "@syncpeer/core/filesystem";
+  import type { ConversionCounts, createDocumentFilesystem } from "@syncpeer/core/filesystem";
   import { safeNativeFailureText } from "./app/storageErrors.ts";
   import { formatSyncthingDeviceId } from "./app/devicePolicies.ts";
   import PasswordInput from "./components/PasswordInput.svelte";
   let { folderId, folderLabel, encrypted, locked = true, passwordDraft, passwordSaved, passwordError, actionError,
     managedStorage, onBack, onOpenGeneralSettings, onUpdatePassword, onSavePassword, onClearPassword,
     onImport, peerId, onMigrate, onRelease, onSettingsSaved, command,
-    nativeFolderMode, chooseNativeFolder, onMigrateBackend }: {
+    nativeFolderMode, chooseNativeFolder, forgetNativeFolder, onMigrateBackend }: {
     folderId: string;
     folderLabel: string;
     locked?: boolean;
@@ -28,6 +28,7 @@
     onMigrate: (folderId: string, target: "encrypted" | "plaintext") => Promise<void>;
     nativeFolderMode?: "picker" | "path";
     chooseNativeFolder?: (path?: string) => Promise<string>;
+    forgetNativeFolder?: (nativeRootId: string) => Promise<void>;
     onMigrateBackend: (folderId: string, target:
       { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string }) => Promise<void>;
     onRelease: (folderId: string, mode: "safe" | "dangerous", confirmedText: string) => Promise<void>;
@@ -50,8 +51,11 @@
   let patternDraft = $state("");
   let nativeDirectory = $state("");
   let bulkLoss = $state<{ missing: number; known: number; blocked: boolean } | null>(null);
-  let migration = $state<{ phase: string; from: { storageBackend: string }; to: { storageBackend: string } } | null>(null);
+  let migration = $state<{ phase: string; from: { storageBackend: string };
+    to: { storageBackend: string; nativeRootId?: string } } | null>(null);
   let migrationNotice = $state("");
+  let conversion = $state<{ nativeRootId: string; planHash: string; counts: ConversionCounts;
+    refusals: string[] } | null>(null);
   let importPassword = $state(""), importApproved = $state(false);
   let folder = $derived(status?.folders.find(value => value.id === folderId));
   let showPassword = $state(false);
@@ -151,6 +155,20 @@
     catch { migration = null; }
   }
 
+  async function cancelInterruptedMigration(folderId: string) {
+    busy = true; error = "";
+    try {
+      await command({ operation: "cancelFolderConversion", id: folderId });
+      if (migration?.to.storageBackend === "native" && migration.to.nativeRootId) {
+        await forgetNativeFolder?.(migration.to.nativeRootId).catch(() => undefined);
+      }
+      migrationNotice = "Interrupted conversion cancelled; the original storage is still authoritative.";
+      await refreshMigration(folderId);
+      await refresh();
+    } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+    finally { busy = false; }
+  }
+
   async function finishMigration(folderId: string) {
     if (!migration) return;
     const previous = migration.from.storageBackend === "native" ? "the previous directory" : "the previous encrypted copy";
@@ -165,6 +183,56 @@
       await refresh();
     } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
     finally { busy = false; }
+  }
+
+  async function previewConversion(folderId: string) {
+    busy = true; error = ""; conversion = null;
+    let nativeRootId: string | undefined;
+    try {
+      nativeRootId = await chooseNativeFolder?.();
+      if (!nativeRootId) throw new Error("No directory was selected.");
+      const preview = await command<{ planHash: string; counts: ConversionCounts; refusals: string[] }>({
+        operation: "folderConversionPreview", id: folderId, nativeRootId,
+      });
+      conversion = { nativeRootId, ...preview };
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+      if (nativeRootId) await forgetNativeFolder?.(nativeRootId).catch(() => undefined);
+    } finally { busy = false; }
+  }
+
+  async function refreshConversion(folderId: string) {
+    if (!conversion) return;
+    busy = true; error = "";
+    try {
+      const preview = await command<{ planHash: string; counts: ConversionCounts; refusals: string[] }>({
+        operation: "folderConversionPreview", id: folderId, nativeRootId: conversion.nativeRootId,
+      });
+      conversion = { ...conversion, ...preview };
+    } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+    finally { busy = false; }
+  }
+
+  async function startConversion(folderId: string) {
+    if (!conversion || conversion.refusals.length) return;
+    busy = true; error = "";
+    try {
+      await command({ operation: "startFolderConversion", id: folderId, nativeRootId: conversion.nativeRootId,
+        planHash: conversion.planHash, confirm: true });
+      conversion = null;
+      await refresh();
+      await refreshMigration(folderId);
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+      await refresh().catch(() => undefined);
+      if (folder?.storageBackend === "native") conversion = null;
+    } finally { busy = false; }
+  }
+
+  async function cancelConversion() {
+    const nativeRootId = conversion?.nativeRootId;
+    conversion = null;
+    if (nativeRootId) await forgetNativeFolder?.(nativeRootId).catch(() => undefined);
   }
 
   async function moveStorage(folderId: string, target: "virtual" | "native") {
@@ -265,6 +333,15 @@
   <h1>Folder settings: {folderLabel || folderId}</h1>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if actionError}<p role="alert">{actionError}</p>{/if}
+  {#if folder?.caseCollision?.length}
+    <p role="alert">Case-insensitive path collision: {folder.caseCollision.slice(0, 3)
+      .map((collision: { left: string; right: string }) => `${collision.left} / ${collision.right}`).join("; ")}.
+      Rename one of the paths and retry.</p>
+  {:else if folder?.error}<p role="alert">{folder.error}</p>{/if}
+  {#if folder?.caseSensitivityAssumed}
+    <p role="status">Case sensitivity could not be verified for this folder; Syncpeer is using conservative
+      case-insensitive checks. Rename any local paths that differ only by case.</p>
+  {/if}
   {#if encrypted}
     <section>
       {#if !locked && !passwordError}
@@ -411,10 +488,46 @@
             </label>
             <button disabled={busy} onclick={() => void moveStorage(folder.id, "native")}>Move to a local directory</button>
           {:else if nativeFolderMode === "picker"}
-            <button disabled={busy} onclick={() => void moveStorage(folder.id, "native")}>Move to a local directory</button>
+            <button disabled={busy} onclick={() => void previewConversion(folder.id)}>Use an existing local folder</button>
+            {#if conversion}
+              <div data-testid="folder-conversion-preview">
+                <h3>Merge preview</h3>
+                <p>Your existing local files keep their names. A remote file with different content at the same
+                  path is preserved as a <code>.sync-conflict-*</code> copy.</p>
+                <ul>
+                  <li>{conversion.counts.identicalFiles} file(s) already identical</li>
+                  <li>{conversion.counts.conflicts} conflict(s)</li>
+                  <li>{conversion.counts.uploads} local file(s) to upload/adopt</li>
+                  <li>{conversion.counts.downloads} remote file(s) to copy into this folder</li>
+                  <li>{conversion.counts.resurrects} local file(s) that restore a remote deletion</li>
+                  {#if conversion.counts.remoteOnlyDirectories > 0}
+                    <li>{conversion.counts.remoteOnlyDirectories} remote folder(s) to create</li>
+                  {/if}
+                  {#if conversion.counts.unavailableRemote > 0}
+                    <li>{conversion.counts.unavailableRemote} remote file(s) unavailable locally</li>
+                  {/if}
+                  <li>{conversion.counts.requiredBytes} byte(s) of additional space needed</li>
+                </ul>
+                {#if conversion.refusals.length}
+                  <p role="alert">Resolve these before converting:</p>
+                  <ul>{#each conversion.refusals as refusal (refusal)}<li>{refusal}</li>{/each}</ul>
+                {/if}
+                <button class="primary" data-testid="folder-conversion-confirm" disabled={busy || conversion.refusals.length > 0}
+                  onclick={() => void startConversion(folder.id)}>Merge and switch to this folder</button>
+                <button data-testid="folder-conversion-refresh" disabled={busy}
+                  onclick={() => void refreshConversion(folder.id)}>Preview again</button>
+                <button data-testid="folder-conversion-cancel" disabled={busy}
+                  onclick={() => void cancelConversion()}>Cancel</button>
+              </div>
+            {/if}
           {/if}
           <p>The previous storage is kept after a switch; remove it only once the new location is verified.</p>
-          {#if migration?.phase === "committed"}
+          {#if migration && migration.phase !== "committed" && migration.from.storageBackend === "virtual" && migration.to.storageBackend === "native"}
+            <p>An earlier storage conversion was interrupted. The original storage is still authoritative.</p>
+            <button disabled={busy} data-testid="cancel-interrupted-conversion"
+              onclick={() => void cancelInterruptedMigration(folder.id)}>Cancel interrupted conversion</button>
+            {#if migrationNotice}<p>{migrationNotice}</p>{/if}
+          {:else if migration?.phase === "committed"}
             <p>A previous storage copy is still retained after the switch.</p>
             <button disabled={busy} onclick={() => void finishMigration(folder.id)}>Finish the storage migration</button>
             {#if migrationNotice}<p>{migrationNotice}</p>{/if}

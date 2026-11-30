@@ -47,6 +47,11 @@ class DocumentRuntimeStorage(private val context: Context) : AutoCloseable {
     "storage" -> request.getJSONObject("input").let { input ->
       if (saf.handles(input)) saf.execute(input) else bytes.execute(input)
     }
+    "caseSensitivity" -> {
+      val id = request.getString("idValue")
+      mapOf("caseSensitivity" to if (id.startsWith("native:")) "insensitive" else "sensitive",
+        "assumed" to false)
+    }
     "nativeRoot" -> when (request.getString("operation")) {
       "register" -> SafNativeRoots.register(context, request.getString("treeUri"))
       "forget" -> { SafNativeRoots.forget(context, request.getString("rootId")); null }

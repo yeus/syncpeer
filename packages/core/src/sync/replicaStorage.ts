@@ -6,10 +6,14 @@ import { assertReplicaPath, isInternalReplicaPath } from "./replicaPaths.js";
 import { compareVersionVectors } from "./folderSync.js";
 import { planReplicaMerge } from "./replicaMerge.js";
 import { equalHash, validateBlockPlan } from "../transfer/blockReuse.js";
+import { CaseCollisionError, type CaseSensitivity } from "./pathCaseCollisions.js";
 
 export interface ReplicaStorage extends ReplicaDestination {
   loadIndex: () => Promise<ReplicaIndex | null>;
   withLock: <T>(operation: () => Promise<T>) => Promise<T>;
+  /** Native plaintext backends must report this; encrypted virtual storage is sensitive. */
+  caseSensitivity?: CaseSensitivity;
+  caseSensitivityAssumed?: boolean;
 }
 
 /** One owner for replica transactions, independent of native storage mechanics. */
@@ -35,7 +39,8 @@ export function createFolderReplica(
         await storage.flushChanges([path]);
       }
     }
-    const index = await scanReplicaIndex(storage, deviceCounterId, previous, hash);
+    const index = await scanReplicaIndex(storage, deviceCounterId, previous, hash, undefined,
+      storage.caseSensitivity);
     if (previous?.pending) await storage.flushChanges([previous.pending.name]);
     await storage.saveIndex(index);
     return index;
@@ -56,6 +61,14 @@ export function createFolderReplica(
       }
       const parent = edit.path.slice(0, edit.path.lastIndexOf("/") + 1).replace(/\/$/, "");
       if (edit.method !== "delete" && parent && (!index.files[parent] || index.files[parent].info.deleted || index.files[parent].info.type !== 1)) {
+        const caseParent = storage.caseSensitivity === "insensitive"
+          ? Object.entries(index.files).find(([name, entry]) => name.toLowerCase() === parent.toLowerCase() &&
+            !entry.info.deleted && entry.info.type === 1)?.[0]
+          : undefined;
+        if (caseParent && caseParent !== parent) {
+          throw new CaseCollisionError("Local edit contains case-insensitive paths",
+            [{ left: parent, right: caseParent }]);
+        }
         throw new Error("Local file parent directory is unavailable.");
       }
       const info: BepFileInfo = { name: edit.path, type: 0, size: 0, blocks: [],
@@ -93,7 +106,7 @@ export function createFolderReplica(
         (_path, offset, size) => {
           if (edit.method !== "write") throw new Error("Metadata edit must not request file contents.");
           return edit.source.readRange(offset, size);
-        }, hash, edit.method === "write");
+        }, hash, edit.method === "write", false, storage.caseSensitivity);
       return (await storage.loadIndex())!.files[edit.path].info;
     }),
     evictCachedFile: (path: string, expectedVersion: BepFileInfo["version"]) => storage.withLock(async () => {
@@ -126,6 +139,7 @@ export function createFolderReplica(
       return true;
     }),
     publishedFiles: async () => Object.values((await storage.loadIndex())?.files ?? {}).map(visibleInfo),
+    hasPendingPublication: async () => (await storage.loadIndex())?.pending !== undefined,
     readCapturedBlock: async (path: string, offset: number, size: number, expectedHash?: Uint8Array) => {
       // A local reader holds an authenticated descriptor from a committed index.
       // Read the ciphertext directly rather than reloading the complete index
@@ -144,7 +158,8 @@ export function createFolderReplica(
     },
     scan: () => storage.withLock(async () => Object.values((await scan()).files).map(visibleInfo)),
     receive: (folderId: string, files: BepFileInfo[], request: ReplicaBlockReader) => storage.withLock(async () =>
-      receiveReplicaFiles(folderId, await scan(), files, storage, request, hash)),
+      receiveReplicaFiles(folderId, await scan(), files, storage, request, hash, false, false,
+        storage.caseSensitivity)),
     rehydrateCachedFile: (folderId: string, file: BepFileInfo, request: ReplicaBlockReader) =>
       storage.withLock(async () => {
         assertReplicaPath(file.name);
@@ -154,7 +169,8 @@ export function createFolderReplica(
             planReplicaMerge(record.info, file).action !== "keep") {
           throw new Error("Requested cache restore is not the previously withdrawn file.");
         }
-        return receiveReplicaFiles(folderId, index, [file], storage, request, hash, false, true);
+        return receiveReplicaFiles(folderId, index, [file], storage, request, hash, false, true,
+          storage.caseSensitivity);
       }),
     // Serving blocks must not wait on a receive lock: both peers may pull concurrently.
     readBlock: async (path: string, offset: number, size: number, expectedHash?: Uint8Array) =>

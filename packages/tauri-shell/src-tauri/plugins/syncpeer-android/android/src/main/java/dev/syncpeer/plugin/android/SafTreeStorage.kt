@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +21,34 @@ import kotlin.concurrent.withLock
  * Only the mapping from an opaque root id to a tree URI is stored here. Folder
  * contents stay in the user's directory; nothing is copied into private storage.
  */
+private fun normalizedDocumentId(value: String): String = value.replace(':', '/').trimEnd('/')
+
+internal fun safDocumentIdsOverlap(left: String, right: String): Boolean {
+  val a = normalizedDocumentId(left)
+  val b = normalizedDocumentId(right)
+  return a == b || a.startsWith("$b/") || b.startsWith("$a/")
+}
+
+internal fun directPathsOverlap(left: String, right: String): Boolean {
+  val a = java.io.File(left).canonicalPath.trimEnd('/')
+  val b = java.io.File(right).canonicalPath.trimEnd('/')
+  return a == b || a.startsWith("$b/") || b.startsWith("$a/")
+}
+
+private fun directPathForTreeUri(context: Context, uri: Uri): String? {
+  val documentId = try { DocumentsContract.getTreeDocumentId(uri) } catch (_: Exception) { return null }
+  val separator = documentId.indexOf(':')
+  if (separator <= 0) return null
+  val volume = documentId.substring(0, separator)
+  val relative = documentId.substring(separator + 1)
+  val root = when (volume) {
+    "primary" -> Environment.getExternalStorageDirectory()
+    else -> context.getExternalFilesDirs(null).mapNotNull { it?.parentFile?.parentFile }
+      .firstOrNull { it.name == volume }
+  } ?: return null
+  return java.io.File(root, relative).canonicalPath
+}
+
 internal object SafNativeRoots {
   private const val PREFERENCES = "saf-native-folder-roots"
   private const val DIRECT_PREFIX = "direct:"
@@ -28,6 +57,34 @@ internal object SafNativeRoots {
 
   private fun preferences(context: Context) =
     context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+  private fun assertNoOverlap(context: Context, treeUri: String?, directPath: String?) {
+    val candidateId = treeUri?.let {
+      try { DocumentsContract.getTreeDocumentId(Uri.parse(it)) } catch (_: Exception) {
+        throw IllegalArgumentException("Selected folder URI is invalid.")
+      }
+    }
+    val candidatePath = directPath ?: treeUri?.let { directPathForTreeUri(context, Uri.parse(it)) }
+    for (stored in preferences(context).all.values.mapNotNull { it as? String }) {
+      if (stored.startsWith(DIRECT_PREFIX)) {
+        val existingPath = stored.removePrefix(DIRECT_PREFIX)
+        if (candidatePath != null && directPathsOverlap(candidatePath, existingPath)) {
+          throw IllegalArgumentException("Selected folder overlaps an already mapped folder.")
+        }
+      } else {
+        val existingId = try { DocumentsContract.getTreeDocumentId(Uri.parse(stored)) } catch (_: Exception) { null }
+        if (candidateId != null && existingId != null && safDocumentIdsOverlap(candidateId, existingId)) {
+          throw IllegalArgumentException("Selected folder overlaps an already mapped folder.")
+        }
+        if (directPath != null) {
+          val existingPath = directPathForTreeUri(context, Uri.parse(stored))
+          if (existingPath != null && directPathsOverlap(directPath, existingPath)) {
+            throw IllegalArgumentException("Selected folder overlaps an already mapped folder.")
+          }
+        }
+      }
+    }
+  }
 
   fun requirePermission(context: Context, treeUri: String) {
     val uri = Uri.parse(treeUri)
@@ -54,6 +111,7 @@ internal object SafNativeRoots {
       canonical.absolutePath.startsWith(context.applicationInfo.dataDir)) {
       throw IllegalArgumentException("Selected folder must be outside Syncpeer's private storage.")
     }
+    assertNoOverlap(context, null, canonical.absolutePath)
     val id = randomId()
     if (!preferences(context).edit().putString(id, DIRECT_PREFIX + canonical.absolutePath).commit()) {
       throw IllegalStateException("Selected folder could not be remembered.")
@@ -80,6 +138,7 @@ internal object SafNativeRoots {
     val tree = DocumentFile.fromTreeUri(context, uri)
       ?: throw IllegalArgumentException("Selected folder is unavailable.")
     if (!tree.isDirectory || !tree.canWrite()) throw IllegalArgumentException("Selected folder is not writable.")
+    assertNoOverlap(context, treeUri, null)
     val id = randomId()
     if (!preferences(context).edit().putString(id, treeUri).commit()) {
       throw IllegalStateException("Selected folder could not be remembered.")

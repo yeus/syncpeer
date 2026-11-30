@@ -29,6 +29,8 @@ export function createEncryptedReplicaStorage(bytes: ReplicaByteStorage, options
   const readStored = createStableByteReader(bytes, options.checkHealth);
   const loadIndex = index.loadIndex;
   return {
+    caseSensitivity: "sensitive",
+    caseSensitivityAssumed: false,
     withLock: operation => options.withLock(async () => { await options.checkHealth(); return operation(); }),
     loadIndex,
     saveIndex: index.saveIndex,

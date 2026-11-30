@@ -31,6 +31,22 @@ class SafStorageTest {
     assertTrue(temp.deleted)
   }
 
+  @Test fun safDocumentIdsRejectExactAndNestedMappingsButNotSiblings() {
+    assertTrue(safDocumentIdsOverlap("primary:DCIM/Camera", "primary:DCIM/Camera"))
+    assertTrue(safDocumentIdsOverlap("primary:DCIM", "primary:DCIM/Camera"))
+    assertTrue(safDocumentIdsOverlap("primary:DCIM/Camera", "primary:DCIM"))
+    assertFalse(safDocumentIdsOverlap("primary:DCIM/Camera", "primary:DCIM/Camera2"))
+    assertTrue(safDocumentIdsOverlap("primary:", "primary:DCIM/Camera"))
+    assertFalse(safDocumentIdsOverlap("primary:DCIM/Camera", "secondary:DCIM/Camera"))
+  }
+
+  @Test fun directPathsRejectExactAndNestedMappingsButNotSiblings() {
+    assertTrue(directPathsOverlap("/tmp/syncpeer-camera", "/tmp/syncpeer-camera"))
+    assertTrue(directPathsOverlap("/tmp/syncpeer-camera", "/tmp/syncpeer-camera/DCIM"))
+    assertTrue(directPathsOverlap("/tmp/syncpeer-camera/DCIM", "/tmp/syncpeer-camera"))
+    assertFalse(directPathsOverlap("/tmp/syncpeer-camera", "/tmp/syncpeer-camera2"))
+  }
+
   @Test fun rangesBeyondOldEndAreCacheMisses() {
     val digests = digestAvailableSafRanges({ ByteArrayInputStream(byteArrayOf(1,2,3)) }, listOf(0L to 2L, 2L to 3L, 8L to 2L))
     assertEquals(1, digests.size)

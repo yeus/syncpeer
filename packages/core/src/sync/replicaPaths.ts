@@ -12,3 +12,9 @@ export const assertReplicaPath = (path: string): void => {
     throw new Error("Invalid replica path.");
   }
 };
+
+/** Every ancestor directory of a replica path, outermost first. */
+export const parentDirectories = (path: string): string[] => {
+  const parts = path.split("/");
+  return parts.slice(0, -1).map((_part, index) => parts.slice(0, index + 1).join("/"));
+};

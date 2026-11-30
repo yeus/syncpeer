@@ -3,7 +3,7 @@ import test from "node:test";
 import { useTemporaryMetadataRoot } from "./node-storage-fixture.ts";
 
 useTemporaryMetadataRoot();
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -19,6 +19,7 @@ import {
   type LocalSyncFile,
 } from "../packages/core/dist/index.js";
 import { createNodeFolderSyncStorage } from "../packages/core/dist/sync/nodeFolderStorage.js";
+import { probeNodeCaseSensitivity } from "../packages/core/dist/sync/nodeReplica.js";
 import { RemoteFs } from "../packages/core/dist/core/model/remoteFs.js";
 import { advanceVersionVector } from "../packages/core/dist/core/protocol/versionVector.js";
 
@@ -441,4 +442,14 @@ test("node version store lists and restores archived content", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("node folder case probe cleans up and reports the platform capability", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "syncpeer-node-case-probe-"));
+  try {
+    const report = await probeNodeCaseSensitivity(root);
+    assert.equal(report.assumed, false);
+    assert.equal((await readdir(root)).some(name => name.startsWith(".syncpeer-case-probe-")), false);
+    if (process.platform === "linux") assert.equal(report.caseSensitivity, "sensitive");
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

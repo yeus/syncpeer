@@ -227,6 +227,20 @@ publication was performed.
   Teardown is deferred until the last document is released. The KeePass source shows the
   delayed revocation above is a grant issue, so this is separate hardening rather than the
   confirmed cause.
+- **Direct-path conversion for picker-refused folders.** Android 11+ refuses to grant a tree for the
+  `Download` root, storage roots and `Android/data`/`Android/obb`, so "Use an existing local folder" could not
+  reach a Downloads directory. Folder settings now offer an opt-in direct absolute path (all-files access,
+  already declared for new native folders) next to the SAF picker. For a direct path the preview registers the
+  directory read-only: `replica_storage.register_read_only` inspects a markerless directory, keeps no private
+  metadata, refuses every write and never writes `.stfolder`; the confirmed conversion still opens it writable
+  and adopts it. A SAF tree preview is unchanged and also performs no writes. Checked on this tree:
+  `cargo test --lib` 82/82 (read-only registration, write refusal, no `.stfolder`), `test-folder-migration.ts`
+  15/15 (markerless direct preview, no writes, adoption only on confirmation), `test-native-filesystem.ts` 11/11,
+  `test-document-filesystem.ts` 48/48, `test-folder-conversion.ts` 22/22, `test-directory-replica.ts` 16/16,
+  `npm run typecheck:app`, ESLint and the settings UI suite. The emulator conversion run and the full sandbox
+  gate were not repeated for this addition. Cancelling now forgets the Android root mapping through
+  `syncpeer_android_forget_native_folder`: the adapter previously always called the desktop forget command, so an
+  Android SAF/direct mapping survived cancellation and a retry on the same directory was refused as overlapping.
 
 Focused checks on this tree (API 36 emulator `emulator-5554`, sandbox, 2026-12-01, uncommitted
 working tree): `scripts/test-document-filesystem.ts` 48/48, `scripts/test-app-state.ts` 49/49, app

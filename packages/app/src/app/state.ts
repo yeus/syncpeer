@@ -795,10 +795,14 @@ export const rootFolderEntries = (state: AppState) => {
   const offered = consentedRemoteFolders(state, state.session.folders);
   const blocked = new Set(state.session.folders.filter(folder =>
     !offered.some(approved => approved.id === folder.id)).map(folder => folder.id));
-  // Offline snapshots are not proof that a share was withdrawn. Keep known
-  // local roots visible while disconnected, but isolate them when connected.
+  // Offline snapshots are not proof that a share was withdrawn. Keep only
+  // roots last offered by a peer, created locally or retaining local bytes
+  // visible while disconnected; a bare stale registration must not flash.
+  const knownOffered = new Set(Object.values(state.offline.snapshots)
+    .flatMap(snapshot => snapshot.folders.map(folder => folder.id)));
   const local = state.localFolders.filter(folder => !blocked.has(folder.id) &&
-    (!state.session.isConnected || folder.createdLocally === true));
+    (folder.createdLocally === true || (!state.session.isConnected &&
+      (knownOffered.has(folder.id) || hasRetainedLocalCopy(state, folder.id)))));
   return [...new Map([...local, ...offered].map(folder => [folder.id, folder])).values()]
     .map(rootEntry).sort((a, b) => a.name.localeCompare(b.name));
 };

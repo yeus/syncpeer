@@ -27,7 +27,7 @@ import { isConfiguredDeviceName } from "../packages/app/src/app/suggestedNames.t
 import { generateMasterPassword } from "../packages/app/src/app/passwords.ts";
 import { observePeer } from "../packages/core/src/peerRegistry.ts";
 import { readInitialVaultStatus } from "../packages/app/src/app/initialVault.ts";
-import { restoreOfflineSnapshot, saveOfflineDirectorySnapshot } from "../packages/app/src/app/syncPolicies.ts";
+import { restoreOfflineSnapshot, saveOfflineDirectorySnapshot, saveOfflineSnapshot } from "../packages/app/src/app/syncPolicies.ts";
 import { clearDirectoryView } from "../packages/app/src/app/actionSupport.ts";
 const PEER_ID = "RXB676UZHQX3SONXROHZ7M3DY2VEMB6LCGQCAG5QJ2VIEDX4RIUQ";
 import { createPageActions } from "../packages/app/src/app/pageActions.ts";
@@ -371,6 +371,10 @@ test("confirmed withdrawn roots are hidden unless they retain local bytes; offli
   const app = createInitialState(null);
   app.localFolders = [{ id: "photos", label: "Photos", readOnly: false }];
   app.localFolders.push({ id: "mine", label: "Mine", readOnly: false, createdLocally: true });
+  app.localFolders.push({ id: "ghost", label: "Ghost", readOnly: false });
+  app.offline.snapshots[PEER_ID] = { deviceId: PEER_ID, remoteDevice: null,
+    folders: [{ id: "photos", label: "Photos", readOnly: false }], folderSyncStates: [],
+    connectedVia: "", transportKind: "", connectionScope: "", directories: {}, lastSeenAtMs: 1 };
   applySessionState(app, { ...createInitialSessionState(), phase: "connected",
     folders: [{ id: "music", label: "Music", readOnly: false }] });
   assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Music"]);
@@ -380,12 +384,31 @@ test("confirmed withdrawn roots are hidden unless they retain local bytes; offli
   assert.deepEqual(withdrawnLocalFolderEntries(app).map(folder => folder.name), ["Photos"]);
   assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Music"]);
   applySessionState(app, createInitialSessionState());
-  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Photos"]);
+  assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Photos"],
+    "Offline keeps only folders last offered by a peer, created locally or retaining local bytes");
   assert.deepEqual(withdrawnLocalFolderEntries(app), [], "Offline is not withdrawal.");
   applySessionState(app, { ...createInitialSessionState(), phase: "connected",
     folders: [{ id: "photos", label: "Photos", readOnly: false }] });
   assert.deepEqual(rootFolderEntries(app).map(folder => folder.name), ["Mine", "Photos"]);
   assert.deepEqual(withdrawnLocalFolderEntries(app), [], "Re-sharing restores the normal folder row.");
+});
+
+test("an authoritative empty folder list clears the offline snapshot only while connected", () => {
+  const state = createInitialState(null);
+  const folder = { id: "old", label: "Old", readOnly: false };
+  const snapshot = { folders: [folder], remoteDevice: null, folderSyncStates: [],
+    connectedVia: "direct-tcp" as const, transportKind: "direct-tcp" as const };
+  state.session.isConnected = true;
+  saveOfflineSnapshot(state, PEER_ID, snapshot);
+  assert.ok(state.offline.snapshots[PEER_ID]);
+  saveOfflineSnapshot(state, PEER_ID, { ...snapshot, folders: [] });
+  assert.equal(state.offline.snapshots[PEER_ID], undefined,
+    "A confirmed full withdrawal must not leave a stale offline folder snapshot");
+  state.session.isConnected = false;
+  saveOfflineSnapshot(state, PEER_ID, snapshot);
+  saveOfflineSnapshot(state, PEER_ID, { ...snapshot, folders: [] });
+  assert.ok(state.offline.snapshots[PEER_ID],
+    "An empty offline list is not proof that the peer withdrew the share");
 });
 
 test("an authorization peer error opens the remote approval prompt", () => {

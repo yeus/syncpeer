@@ -123,6 +123,8 @@ interface DocumentRuntime {
   readonly folderKeys: Map<string, Uint8Array>;
   readonly handles: Map<number, DocumentHandle>;
   readonly stalePreviewGrants: Map<string, number>;
+  /** Folders currently offered by the authorized peer; in-memory provider visibility. */
+  visibleFolderIds: Set<string>;
   readonly recoveryIssues: Map<string, string[]>;
   /** One-shot confirmations for a native folder scan that would withdraw many files. */
   readonly bulkLossConfirmations: Set<string>;
@@ -1503,6 +1505,83 @@ const grantStalePreviewAction = async (runtime: DocumentRuntime, id: string) => 
   runtime.stalePreviewGrants.set(id, Date.now() + 90_000);
 };
 
+/** Metadata-only remote entries for the All-files scope; offline returns null. */
+const providerRemoteDirectory = async (
+  runtime: DocumentRuntime,
+  folder: FolderRegistration,
+  path: string,
+): Promise<Array<{ name: string; type: "file" | "directory"; size: number; modifiedMs: number }> | null> => {
+  const remote = runtime.options.remoteDirectory;
+  if (!remote) return null;
+  try { return await remote(folder.id, path); }
+  catch { return null; }
+};
+
+/** Merge remote-only entries into an attached folder without duplicating local ones. */
+const providerListAllEntries = async (runtime: DocumentRuntime, canonical: string) => {
+  const { folderId, path } = decodeDocumentId(canonical);
+  const folder = runtime.registry?.getState().find(value => value.id === folderId);
+  let local: Awaited<ReturnType<typeof listEntriesAction>> = [];
+  let localError: unknown;
+  try { local = await listEntriesAction(runtime, canonical); }
+  catch (error) { localError = error; }
+  if (!folder || !runtime.registry!.getReplica(folderId)) {
+    if (localError) throw localError;
+    return local;
+  }
+  const remote = await providerRemoteDirectory(runtime, folder, path);
+  if (!remote) {
+    if (localError) throw localError;
+    return local;
+  }
+  if (localError) {
+    // Only a remote directory may replace a missing local entry; a remote file
+    // or a local root failure must keep the original error.
+    const remoteEntry = path ? await remoteStat(runtime, folder, path).catch(() => null) : null;
+    if (!remoteEntry?.directory) throw localError;
+  }
+  const known = new Set(local.map(entry => decodeDocumentId(entry.id).path));
+  const prefix = path ? `${path}/` : "";
+  const merged = [...local];
+  for (const entry of remote) {
+    const entryPath = prefix + entry.name;
+    if (known.has(entryPath)) continue;
+    known.add(entryPath);
+    merged.push(toEntry(folder, entryPath, entry.size, entry.type === "directory", entry.modifiedMs, false));
+  }
+  return merged.sort((left, right) => left.name.localeCompare(right.name));
+};
+
+const folderHasLiveFiles = async (runtime: DocumentRuntime, folder: FolderRegistration) => {
+  if (folder.storageBackend === "native" || folder.createdLocally === true) return true;
+  const replica = runtime.registry?.getReplica(folder.id);
+  if (!replica) return false;
+  try {
+    return (await (replica.publishedFiles?.() ?? replica.scan()))
+      .some(info => !info.deleted && !info.invalid && !isInternalReplicaPath(info.name) &&
+        [0, 1].includes(Number(info.type ?? 0)));
+  } catch { return false; }
+};
+
+/** Hide empty registrations that no current authorized session offers, without deleting them. */
+const providerVisibleFolders = async (runtime: DocumentRuntime) => {
+  const folders = await runtime.configs.load();
+  const visible: FolderRegistration[] = [];
+  for (const folder of folders) {
+    if (runtime.visibleFolderIds.has(folder.id) || await folderHasLiveFiles(runtime, folder)) {
+      visible.push(folder);
+    }
+  }
+  return visible;
+};
+
+const setVisibleFoldersAction = (runtime: DocumentRuntime, ids: string[]) => {
+  if (!Array.isArray(ids) || ids.length > 10000 ||
+    ids.some(id => typeof id !== "string" || !id || id.length > 512) ||
+    new Set(ids).size !== ids.length) throw new Error("Invalid visible folder IDs.");
+  runtime.visibleFolderIds = new Set(ids);
+};
+
 const providerStatAction = async (runtime: DocumentRuntime, id: string) => {
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   if (isProviderRoot(id)) {
@@ -1511,7 +1590,15 @@ const providerStatAction = async (runtime: DocumentRuntime, id: string) => {
   }
   const { scope, canonical } = parseProviderId(id);
   if (canonical.includes("/")) await ensureProviderFolderOpen(runtime, decodeDocumentId(canonical).folderId);
-  const entry = await statById(runtime, canonical);
+  let entry: Awaited<ReturnType<typeof statById>>;
+  try { entry = await statById(runtime, canonical); }
+  catch (error) {
+    const decoded = decodeDocumentId(canonical);
+    const folder = runtime.registry?.getState().find(value => value.id === decoded.folderId);
+    const remote = folder && decoded.path ? await remoteStat(runtime, folder, decoded.path).catch(() => null) : null;
+    if (!remote) throw error;
+    entry = remote;
+  }
   if (scope === "local" && !entry.directory && entry.available !== true) {
     // The Local root never pretends a remote-only entry is a local file.
     throw new Error("Document is not available on this device.");
@@ -1525,7 +1612,7 @@ const providerStatAction = async (runtime: DocumentRuntime, id: string) => {
 const providerListAction = async (runtime: DocumentRuntime, id: string) => {
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   if (isProviderRoot(id)) {
-    const folders = (await runtime.configs.load()).map(folder => toEntry(folder, "", 0, true, 0,
+    const folders = (await providerVisibleFolders(runtime)).map(folder => toEntry(folder, "", 0, true, 0,
       folderHasLocalContent(runtime, folder)));
     const scoped = folders.map(entry => ({ ...entry,
       id: scopedProviderId(entry.id, id === LOCAL_ROOT_DOCUMENT_ID ? "local" : "all") }));
@@ -1533,7 +1620,9 @@ const providerListAction = async (runtime: DocumentRuntime, id: string) => {
   }
   const { scope, canonical } = parseProviderId(id);
   await ensureProviderFolderOpen(runtime, decodeDocumentId(canonical).folderId);
-  const entries = await listEntriesAction(runtime, canonical);
+  const entries = scope === "all"
+    ? await providerListAllEntries(runtime, canonical)
+    : await listEntriesAction(runtime, canonical);
   const scoped = entries.map(entry => ({ ...entry, id: scopedProviderId(entry.id, scope) }));
   const visible = scope === "local"
     ? scoped.filter(entry => entry.directory || entry.available === true)
@@ -1603,15 +1692,15 @@ const openProviderPreview = async (runtime: DocumentRuntime, folder: FolderRegis
 
 const providerOpenAction = async (runtime: DocumentRuntime, id: string, mode: string) => {
   const { scope, canonical } = parseProviderId(id);
-  if (scope === "local") {
-    const entry = await statById(runtime, canonical);
-    if (!entry.directory && entry.available !== true) throw new Error("Document is not available on this device.");
-  }
   const { folderId, path } = decodeDocumentId(canonical);
   await ensureProviderFolderOpen(runtime, folderId);
-  if (path && !runtime.registry?.getReplica(folderId)) {
+  const local = await statById(runtime, canonical).catch(() => null);
+  if (scope === "local" && (!local || (!local.directory && local.available !== true))) {
+    throw new Error("Document is not available on this device.");
+  }
+  if (path && (!local || local.available !== true)) {
     const folder = runtime.registry?.getState().find(value => value.id === folderId);
-    if (!folder) throw new Error("Document folder is unavailable.");
+    if (!folder || local?.directory) throw new Error("Document is unavailable.");
     // Remote-only preview: fetched bytes go into the bounded encrypted preview
     // cache, never into a re-attached local copy and never into favorites.
     return openProviderPreview(runtime, folder, path, mode, canonical);
@@ -2484,6 +2573,9 @@ const createSettingsActions = (runtime: DocumentRuntime) => ({
   saveUiState: (value: unknown) => runQueued(runtime, () => runtime.vault.saveUiState(value), "saveUiState"),
   rememberFolder: (folder: { id: string; label: string }) =>
     runQueued(runtime, () => rememberFolderAction(runtime, folder)),
+  setVisibleFolders: (ids: string[]) => runQueued(runtime, async () => {
+    setVisibleFoldersAction(runtime, ids);
+  }),
   recoverOwnedDevice: (syncthingId: string, kit: Parameters<Vault["recoverOwnedDevice"]>[1], password: string) =>
     runQueued(runtime, async () => {
       await reconcileSpaceDeviceMembership(runtime);
@@ -2719,6 +2811,7 @@ export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => 
     settingsRefreshQueued: false,
     nextHandle: 0,
     stalePreviewGrants: new Map(),
+    visibleFolderIds: new Set(),
     closed: false,
     syncMutationRevision: 0,
     queue: Promise.resolve(),

@@ -1352,6 +1352,7 @@ test("DocumentsProvider roots separate locally available files from remote-only 
     await documents.createLocalVault();
     await documents.register({ id: "notes", label: "Notes", password: "synthetic-native-password" });
     await documents.register({ id: "remote", label: "Remote", browseOnly: true });
+    await documents.setVisibleFolders(["notes", "remote"]);
 
     assert.deepEqual(documents.providerRoots().map(root => [root.rootId, root.documentId]),
       [["syncpeer-local", "syncpeer-local-root"], ["syncpeer", "syncpeer-root"]]);
@@ -1383,6 +1384,109 @@ test("DocumentsProvider roots separate locally available files from remote-only 
     assert.equal(documents.providerIsChild("local/notes/", "local/remote/shared.txt"), false,
       "Subtrees stay inside their scope and folder");
     assert.equal(documents.providerIsChild("local/notes/", "local/notes/entry.txt"), true);
+  } finally { await documents.close(); }
+});
+
+test("All files lists remote-only entries inside an attached local folder", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  const encoder = new TextEncoder();
+  let online = true;
+  const remote = {
+    entries: [
+      { name: "local.txt", type: "file" as const, size: 5, modifiedMs: 1_000 },
+      { name: "remote.txt", type: "file" as const, size: 6, modifiedMs: 2_000 },
+      { name: "nested", type: "directory" as const, size: 0, modifiedMs: 3_000 },
+    ],
+    content: encoder.encode("remote"),
+  };
+  const documents = createDocumentFilesystem({
+    profileId: "provider-all-files-fixture", deviceCounterId: "24", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: (() => { let remembered: string | null = null; return {
+      isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async (value: string) => { remembered = value; }, remove: async () => { remembered = null; } }; })(),
+    remoteDirectory: async (folderId, path) => {
+      assert.equal(folderId, "mixed");
+      if (!online) throw new Error("Peer session is unavailable.");
+      if (path === "nested") {
+        return [{ name: "inside.txt", type: "file" as const, size: 6, modifiedMs: 4_000 }];
+      }
+      assert.equal(path, "");
+      return remote.entries;
+    },
+    fetchRemoteFile: async () => remote.content.slice(),
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "mixed", label: "Mixed", password: "synthetic-native-password" });
+    await documents.attachDownloads("mixed");
+    const download = await documents.beginDownload("mixed", "local.txt", 5, 1_000);
+    await documents.write(download, 0, encoder.encode("local"));
+    await documents.finishDownload(download);
+
+    const all = await documents.providerList("mixed/");
+    assert.deepEqual(all.map(entry => [entry.name, entry.directory, entry.available]), [
+      ["local.txt", false, true],
+      ["nested", true, false],
+      ["remote.txt", false, false],
+    ], "All files merges remote-only entries into an attached folder without duplicating local ones");
+    assert.equal((await documents.providerStat("mixed/remote.txt")).available, false);
+    assert.deepEqual((await documents.providerList("mixed/nested")).map(entry => [entry.name, entry.available]),
+      [["inside.txt", false]], "A remote-only directory lists its remote children");
+    const handle = await documents.providerOpen("mixed/remote.txt", "r");
+    try { assert.equal(new TextDecoder().decode(await documents.read(handle, 0, 6)), "remote"); }
+    finally { await documents.release(handle); }
+
+    const local = await documents.providerList("local/mixed/");
+    assert.deepEqual(local.map(entry => entry.name), ["local.txt"],
+      "The Local root keeps its local-only filter");
+    await assert.rejects(documents.providerStat("local/mixed/remote.txt"),
+      /not available on this device/);
+    await assert.rejects(documents.providerOpen("local/mixed/remote.txt", "r"),
+      /not available on this device/);
+
+    online = false;
+    assert.deepEqual((await documents.providerList("mixed/")).map(entry => entry.name),
+      ["local.txt"], "An offline peer falls back to the local index");
+  } finally { await documents.close(); }
+});
+
+test("DocumentsProvider roots hide empty registrations until a session offers them", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  const encoder = new TextEncoder();
+  const documents = createDocumentFilesystem({
+    profileId: "provider-visible-folders-fixture", deviceCounterId: "25", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: (() => { let remembered: string | null = null; return {
+      isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async (value: string) => { remembered = value; }, remove: async () => { remembered = null; } }; })(),
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    for (const folder of [
+      { id: "kept", label: "Kept", password: "synthetic-native-password" },
+      { id: "stale", label: "Stale", password: "synthetic-native-password" },
+      { id: "owned", label: "Owned", password: "synthetic-native-password", createdLocally: true },
+    ]) {
+      await documents.register(folder);
+      await documents.attachDownloads(folder.id);
+    }
+    const download = await documents.beginDownload("kept", "file.txt", 4, 1_000);
+    await documents.write(download, 0, encoder.encode("data"));
+    await documents.finishDownload(download);
+
+    const ids = async () => (await documents.providerList("syncpeer-root")).map(entry => entry.id).sort();
+    assert.deepEqual(await ids(), ["kept/", "owned/"],
+      "An empty registration that no peer offers is hidden; local bytes and locally created roots remain");
+    await dispatchDocumentCommandWithSessionConfiguration(documents,
+      { operation: "setVisibleFolders", ids: ["stale"] }, () => {});
+    assert.deepEqual(await ids(), ["kept/", "owned/", "stale/"],
+      "A folder in the authorized session becomes visible again");
+    await documents.setVisibleFolders([]);
+    assert.deepEqual(await ids(), ["kept/", "owned/"],
+      "A withdrawn or unauthorized folder is hidden without deleting its registration");
   } finally { await documents.close(); }
 });
 

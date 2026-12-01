@@ -523,8 +523,14 @@
       }).catch(() => { /* Retain known roots while native storage is unavailable. */ });
     },
   });
-  const scheduleFolderSync = (folders: FolderSyncRequest["folders"]) =>
-    queueFolderSync({ folders: consentedSessionFolders(folders), passwords: activeFolderPasswords(app) });
+  const scheduleFolderSync = (folders: FolderSyncRequest["folders"]) => {
+    const consented = consentedSessionFolders(folders);
+    // The provider must not expose an empty registration that no authorized
+    // peer currently offers; keep the session's visible ids in memory only.
+    void documentCommand({ operation: "setVisibleFolders", ids: consented.map(folder => folder.id) })
+      .catch(() => { /* Provider visibility is best effort. */ });
+    return queueFolderSync({ folders: consented, passwords: activeFolderPasswords(app) });
+  };
 
 
   const unsubscribe = sessionStore.subscribe((next) => {

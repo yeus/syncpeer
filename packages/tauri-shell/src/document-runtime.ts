@@ -269,6 +269,7 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
     ownedDevices: documents.ownedDevices,
     sessionSharedFolders: documents.sessionSharedFolders,
     rememberFolder: documents.rememberFolder,
+    setVisibleFolders: documents.setVisibleFolders,
     cachedFiles: documents.cachedFiles,
     digestCachedFiles: documents.digestCachedFiles,
     beginDownload: documents.beginDownload,
@@ -603,6 +604,9 @@ class AndroidSessionRuntime {
     };
     const sharedFolders = await this.documentFoldersAvailable()
       ? await this.documents.sessionSharedFolders(options.remoteId ?? "") : [];
+    // Keep provider roots scoped to the authorized folders even when the
+    // Activity is closed and the service owns the session.
+    await this.documents.setVisibleFolders(sharedFolders.map(folder => folder.id)).catch(() => undefined);
     return {
       host: options.host,
       port: options.port,

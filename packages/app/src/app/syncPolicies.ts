@@ -53,7 +53,15 @@ export const saveOfflineSnapshot = (
 ) => {
   const deviceId = normalizeDeviceId(sourceDeviceId);
   if (!deviceId) return;
-  if (snapshot.folders.length === 0 && snapshot.folderSyncStates.length === 0) return;
+  if (snapshot.folders.length === 0 && snapshot.folderSyncStates.length === 0) {
+    // A connected empty offer is authoritative; an offline empty list is not.
+    if (state.session.isConnected) {
+      const remaining = { ...state.offline.snapshots };
+      delete remaining[deviceId];
+      state.offline.snapshots = remaining;
+    }
+    return;
+  }
   const previous = state.offline.snapshots[deviceId];
   state.offline.snapshots = {
     ...state.offline.snapshots,

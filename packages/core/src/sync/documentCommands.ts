@@ -358,6 +358,13 @@ const commandHandlers: Record<string, CommandHandler> = {
   uiState: ({ documents }) => documents.uiState(),
   saveUiState,
   rememberFolder: ({ documents, text }) => documents.rememberFolder({ id: text("id"), label: text("label") }),
+  setVisibleFolders: ({ documents, command }) => {
+    if (!Array.isArray(command.ids) || command.ids.length > 10000 ||
+      command.ids.some(id => typeof id !== "string" || !id || id.length > 512)) {
+      throw new Error("Invalid visible folder IDs.");
+    }
+    return documents.setVisibleFolders(command.ids as string[]);
+  },
   cachedFiles: ({ documents }) => documents.cachedFiles(),
   digestCachedFiles,
   folderFiles: ({ documents, text }) => documents.cachedFiles(text("folderId")),

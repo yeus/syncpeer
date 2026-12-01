@@ -54,7 +54,9 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   @Volatile private var runtimeSummary = "Starting document access…"
   private var bound = false
   private var ready = CompletableFuture<DocumentRuntimeService.RuntimeBinder>()
-  private val ioThread by lazy { HandlerThread("SyncpeerDocumentsIO").apply { start() } }
+  private var ioThread: HandlerThread? = null
+  private val lifecycle = DocumentProviderLifecycle()
+  @Volatile private var tearingDown = false
   @Volatile private var runtime: DocumentRuntimeService.RuntimeBinder? = null
   private val connection = object : ServiceConnection {
     override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -78,7 +80,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
       bound = false
       runtimeSummary = "Document runtime is restarting."
       notifyRoots()
-      ensureRuntime()
+      if (!tearingDown) ensureRuntime()
     }
     override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
     override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
@@ -96,10 +98,32 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   }
 
   @Synchronized override fun shutdown() {
-    if (bound) context?.applicationContext?.unbindService(connection)
-    bound = false
-    if (runtime != null) ioThread.quitSafely()
+    if (lifecycle.requestShutdown()) teardownRuntime()
+    else context?.let { app -> DiagnosticLogJournal.recordNative(app, "native.provider.shutdown_deferred", "info",
+      JSONObject().put("openDocuments", lifecycle.openCount())) }
     super.shutdown()
+  }
+
+  @Synchronized private fun ioHandler(): Handler {
+    val thread = ioThread?.takeIf { it.isAlive } ?: HandlerThread("SyncpeerDocumentsIO").also {
+      it.start(); ioThread = it
+    }
+    return Handler(thread.looper)
+  }
+
+  /** Release runtime resources only after the last proxy descriptor is gone. */
+  @Synchronized private fun teardownRuntime() {
+    tearingDown = true
+    try {
+      if (bound) runCatching { context?.applicationContext?.unbindService(connection) }
+      bound = false
+      runtime = null
+      ioThread?.quitSafely()
+      ioThread = null
+      ready.completeExceptionally(FileNotFoundException("Document runtime closed."))
+      ready = CompletableFuture()
+      runtimeSummary = "Document runtime is restarting."
+    } finally { tearingDown = false }
   }
 
   private fun notifyRoots() {
@@ -347,14 +371,19 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
         catch (error: Exception) {
           context?.let { app -> DiagnosticLogJournal.recordNative(app, "native.provider.release_failed", "warning",
             JSONObject().put("errorType", error.javaClass.simpleName.take(48))) }
-        } finally { owner?.releaseDocumentLease(lease) }
+        } finally {
+          owner?.releaseDocumentLease(lease)
+          if (lifecycle.documentReleased()) teardownRuntime()
+        }
       }
     }
     try {
       signal?.throwIfCanceled()
       // Truncation is already durable in the core journal.
       val manager = context!!.getSystemService(Context.STORAGE_SERVICE) as StorageManager
-      return manager.openProxyFileDescriptor(ParcelFileDescriptor.parseMode(mode), callback, Handler(ioThread.looper))
+      val descriptor = manager.openProxyFileDescriptor(ParcelFileDescriptor.parseMode(mode), callback, ioHandler())
+      lifecycle.documentOpened()
+      return descriptor
     } catch (error: Exception) {
       try { command(JSONObject().put("operation", "release").put("handle", handle).put("abort", true)) }
       finally { owner?.releaseDocumentLease(lease) }

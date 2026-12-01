@@ -1466,14 +1466,28 @@ class DocumentRuntimeService : Service() {
         else "Preparing selected folders…",
       true,
     )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        SyncpeerSessionConstants.NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    } else {
-      startForeground(SyncpeerSessionConstants.NOTIFICATION_ID, notification)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          SyncpeerSessionConstants.NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(SyncpeerSessionConstants.NOTIFICATION_ID, notification)
+      }
+    } catch (error: IllegalStateException) {
+      // Android 12+ denies foreground promotion while the app is in the
+      // background, e.g. when a DocumentsProvider client binds this service.
+      // This call may run from a posted main-thread callback outside every
+      // caller's catch, so handle the denial here. The bound service keeps
+      // serving open documents without foreground status. Catch the API 31
+      // class through its superclass so minSdk devices never load it.
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        error !is android.app.ForegroundServiceStartNotAllowedException) throw error
+      DiagnosticLogJournal.recordNative(applicationContext, "native.document.foreground_denied", "warning",
+        JSONObject().put("leases", documentLeases.size).put("phase", sessionPhase))
+      return
     }
     foregroundStarted = true
     publishSessionStatus()

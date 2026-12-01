@@ -391,6 +391,87 @@ test("document conversion previews and merges an existing native directory", asy
   } finally { await documents.close(); }
 });
 
+test("the conversion preview inspects a markerless direct directory read-only", async () => {
+  const { openStorage: openBacking, roots } = memoryDocumentStorage();
+  const direct = "camera-direct";
+  const modes: string[] = [];
+  // Production direct roots are registered read-only for a preview: they have no
+  // replica marker yet, so a writable open fails its health check.
+  const openStorage = async (id: string, mode?: "readOnly") => {
+    const storage = await openBacking(id);
+    const readOnly = mode === "readOnly";
+    modes.push(`${id}:${readOnly ? "readOnly" : "writable"}`);
+    if (id !== direct) return storage;
+    const writable = () => { if (readOnly) throw new Error("Selected folder is read-only"); };
+    return { ...storage,
+      checkHealth: async () => {
+        if (readOnly) return;
+        if (!roots.get(direct)!.files.has(".stfolder")) {
+          throw new Error("Replica folder marker unavailable or replaced");
+        }
+      },
+      initializeReplica: async (options?: { adoptExisting?: boolean }) => {
+        writable(); await storage.initializeReplica(options);
+      },
+      createSink: async (path: string, size: number) => { writable(); return storage.createSink(path, size); },
+      makeDirectory: async (path: string) => { writable(); await storage.makeDirectory(path); },
+      remove: async (path: string) => { writable(); await storage.remove(path); } };
+  };
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-direct-path-fixture", deviceCounterId: "30", openStorage,
+    profile: await openBacking("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const encoder = new TextEncoder(), decoder = new TextDecoder();
+  const writeTarget = async (storage: Awaited<ReturnType<typeof openBacking>>, path: string, text: string) => {
+    const bytes = encoder.encode(text);
+    const sink = await storage.createSink(path, bytes.length);
+    await sink.write(0, bytes);
+    await sink.commit();
+  };
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    for (const [path, text] of [["identical.txt", "same"], ["remote-only.txt", "remote"]] as const) {
+      const fileId = (await documents.create(encodeDocumentId("camera", ""), path, false)).id;
+      const handle = await documents.open(fileId, "w");
+      await documents.write(handle, 0, encoder.encode(text));
+      await documents.flush(handle);
+      await documents.release(handle);
+    }
+    const existing = await openBacking(direct);
+    await writeTarget(existing, "identical.txt", "same");
+    await writeTarget(existing, "local-only.txt", "local");
+    const before = [...roots.get(direct)!.files.keys()].sort();
+    assert.equal(before.some(name => name.startsWith(".stfolder")), false,
+      "an existing Downloads-like directory has no Syncpeer marker");
+    modes.length = 0;
+
+    const preview = await documents.folderConversionPreview("camera", direct);
+    assert.deepEqual(preview.refusals, []);
+    assert.equal(preview.counts.identicalFiles, 1);
+    assert.equal(preview.counts.localOnlyFiles, 1);
+    assert.equal(preview.counts.remoteOnlyFiles, 1);
+    assert.deepEqual(modes.filter(value => value.startsWith(direct)), [`${direct}:readOnly`],
+      "the preview opens the selected directory for inspection only");
+    assert.deepEqual([...roots.get(direct)!.files.keys()].sort(), before,
+      "a preview never writes, marks or adopts the selected directory");
+
+    await documents.startFolderConversion("camera", direct, preview.planHash);
+    assert.ok(modes.filter(value => value.startsWith(direct)).includes(`${direct}:writable`),
+      "the confirmed conversion opens the directory for writing");
+    assert.ok(roots.get(direct)!.files.has(".stfolder"),
+      "the confirmed conversion adopts the directory through the normal scan");
+    assert.equal((await documents.status()).folders.find(value => value.id === "camera")!.storageBackend,
+      "native");
+    assert.equal(decoder.decode(roots.get(direct)!.files.get("local-only.txt")!.bytes), "local",
+      "the user's existing file keeps its path");
+  } finally { await documents.close(); }
+});
+
 test("a changed target invalidates the confirmed conversion plan", async () => {
   const { openStorage } = memoryDocumentStorage();
   let remembered: string | null = null;

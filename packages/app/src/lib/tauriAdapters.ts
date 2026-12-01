@@ -392,7 +392,7 @@ class TauriAdapters {
     return this.invoke<T>(command, args);
   };
 
-  private nativeStorage(rootPath: string, caseSensitivity?: CaseSensitivityReport) {
+  private nativeStorage(rootPath: string, caseSensitivity?: CaseSensitivityReport, readOnly = false) {
     return createNativeFilesystem(
       request => this.invokeWithLogging("syncpeer_replica_storage", { request }), rootPath, {
         read: async ({ rootId, path, offset, size }) => rawBytes(
@@ -417,7 +417,7 @@ class TauriAdapters {
         writeFiles: async ({ rootId, files }) => {
           await this.invokeWithLogging("syncpeer_replica_storage_write_files_binary", nativeWriteFilesRequest(rootId, files));
         },
-      }, caseSensitivity);
+      }, { caseSensitivity, readOnly });
   }
 
   private async nativeFolderCaseSensitivity(storageId: string): Promise<CaseSensitivityReport> {
@@ -450,12 +450,12 @@ class TauriAdapters {
           request: { action: "resolve", folderId: nativeRootIdOf(storageId) } })
         : this.invokeWithLogging<string>("syncpeer_profile_storage_root",
           { request: { profileId: "documents", storageId } });
-      const storage = async (storageId: string) => {
+      const storage = async (storageId: string, mode?: "readOnly") => {
         const rootPath = await root(storageId);
         const caseSensitivity = isNativeRootId(storageId)
           ? await this.nativeFolderCaseSensitivity(storageId)
           : { caseSensitivity: "sensitive" as const, assumed: false };
-        return this.nativeStorage(rootPath, caseSensitivity);
+        return this.nativeStorage(rootPath, caseSensitivity, mode === "readOnly");
       };
       const deviceId = await this.invokeWithLogging<string>("syncpeer_get_default_device_id");
       let counter = 0xcbf29ce484222325n;

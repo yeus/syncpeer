@@ -62,7 +62,7 @@ interface DocumentFilesystemOptions {
   profileId: string;
   deviceCounterId: string;
   profile: NativeFs;
-  openStorage: (id: string) => Promise<NativeFs>;
+  openStorage: (id: string, mode?: "readOnly") => Promise<NativeFs>;
   rememberedSecret: RememberedUnlockSecretStore;
   randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>;
   availableBytes: () => Promise<number>;
@@ -928,7 +928,9 @@ const folderConversionPreviewAction = async (runtime: DocumentRuntime, folderId:
   if (await replica.hasPendingPublication?.()) {
     throw new Error("Resolve the unfinished file publication before converting.");
   }
-  const target = await runtime.options.openStorage(targetRootId);
+  // The target is an existing directory that may have no replica marker yet;
+  // a writable registration would require one, and a preview must not create it.
+  const target = await runtime.options.openStorage(targetRootId, "readOnly");
   try {
     await target.checkHealth();
     const plan = await planFolderConversion({

@@ -5,7 +5,7 @@ import { caseSensitivityReportOf } from "./pathCaseCollisions.js";
 
 /** Byte-storage command contract; no keys or plaintext metadata cross this boundary. */
 export type NativeFilesystemRequest =
-  | { operation: "register"; rootPath: string; metadataPrefixes: string[] }
+  | { operation: "register"; rootPath: string; metadataPrefixes: string[]; readOnly?: boolean }
   | { operation: "release"; rootId: number }
   | { operation: "backupMetadata"; rootId: number }
   | { operation: "initializeReplica"; rootId: number; adoptExisting?: boolean }
@@ -54,17 +54,21 @@ export async function createNativeFilesystem(
   request: (request: NativeFilesystemRequest) => Promise<unknown>,
   rootPath: string,
   binary?: NativeFilesystemBinaryIo,
-  caseSensitivity?: unknown,
+  options?: {
+    caseSensitivity?: unknown;
+    /** Inspect an existing directory without adopting, marking or writing it. */
+    readOnly?: boolean;
+  },
 ) {
   // Callers that cannot establish a capability get conservative case checks.
-  const sensitivity = caseSensitivityReportOf(caseSensitivity);
+  const sensitivity = caseSensitivityReportOf(options?.caseSensitivity);
   // Core declares private metadata; native storage packs the opaque bytes into SQLite.
   // File content, scratch data, and archived versions continue to use file storage.
   const rootId = handle(await request({ operation: "register", rootPath, metadataPrefixes: [
     ".syncpeer-vault-record", ".syncpeer-document-folders", ".syncpeer-replica-index",
     ".syncpeer-ciphertext-index", ".syncpeer-baseline-", ".syncpeer-directory-catalog", ".syncpeer-cache-access",
     ".syncpeer-favorite-sync",
-  ] }));
+  ], ...(options?.readOnly ? { readOnly: true } : {}) }));
   const active = new Set<Promise<unknown>>();
   let closing = false;
   let closeTask: Promise<void> | undefined;

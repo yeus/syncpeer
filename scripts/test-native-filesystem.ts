@@ -195,21 +195,39 @@ test("native adapter rejects malformed byte responses and unsafe directory entri
   } finally { await fs.close(); }
 });
 
+test("only an explicit read-only request registers an inspection handle", async () => {
+  const requests: NativeFilesystemRequest[] = [];
+  const request = async (value: NativeFilesystemRequest) => {
+    requests.push(value);
+    return value.operation === "register" ? 1 : null;
+  };
+  const readable = await createNativeFilesystem(request, "/synthetic-root", undefined, { readOnly: true });
+  assert.equal((requests[0] as { readOnly?: boolean }).readOnly, true,
+    "a preview asks the storage for an inspection-only handle");
+  await readable.close();
+  requests.length = 0;
+  const writable = await createNativeFilesystem(request, "/synthetic-root");
+  assert.equal("readOnly" in (requests[0] as Record<string, unknown>), false,
+    "a normal folder open keeps the strict writable registration");
+  await writable.close();
+});
+
 test("native storage exposes reported case sensitivity and conservatively defaults unknown", async () => {
   const request = async (value: NativeFilesystemRequest) => value.operation === "register" ? 1 : null;
   const insensitive = await createNativeFilesystem(request, "/synthetic-root", undefined,
-    { caseSensitivity: "insensitive", assumed: false });
+    { caseSensitivity: { caseSensitivity: "insensitive", assumed: false } });
   assert.equal(insensitive.caseSensitivity, "insensitive");
   assert.equal(insensitive.caseSensitivityAssumed, false);
   await insensitive.close();
 
-  const sensitive = await createNativeFilesystem(request, "/synthetic-root", undefined, "sensitive");
+  const sensitive = await createNativeFilesystem(request, "/synthetic-root", undefined,
+    { caseSensitivity: "sensitive" });
   assert.equal(sensitive.caseSensitivity, "sensitive");
   assert.equal(sensitive.caseSensitivityAssumed, false);
   await sensitive.close();
 
   const unknown = await createNativeFilesystem(request, "/synthetic-root", undefined,
-    { caseSensitivity: "not-a-capability", assumed: false });
+    { caseSensitivity: { caseSensitivity: "not-a-capability", assumed: false } });
   assert.equal(unknown.caseSensitivity, "insensitive");
   assert.equal(unknown.caseSensitivityAssumed, true);
   await unknown.close();

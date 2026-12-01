@@ -35,6 +35,9 @@ struct ReplicaRootGuard {
     identity: String,
     marker: Option<String>,
     app_private_profile: bool,
+    /// Registration mode for reading only; every write, marker creation and
+    /// metadata operation is refused for these handles.
+    read_only: bool,
 }
 
 fn file_identity(metadata: &Metadata) -> io::Result<String> {
@@ -95,6 +98,22 @@ fn registered_marker_identity(root: &Dir, app_private_profile: bool) -> io::Resu
     } else {
         marker_identity(root)
     }
+}
+
+/// A user-selected directory: absolute, a real directory and not a symlink.
+fn open_user_directory(path: &Path) -> io::Result<Dir> {
+    if !path.is_absolute() {
+        return Err(invalid(
+            "Selected folder must be an absolute directory without a root symlink",
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(invalid(
+            "Selected folder must be an absolute directory without a root symlink",
+        ));
+    }
+    Dir::open_ambient_dir(path, cap_std::ambient_authority())
 }
 
 fn check_root_path(guard: &ReplicaRootGuard) -> io::Result<()> {
@@ -261,12 +280,7 @@ impl ReplicaRoots {
     }
 
     pub fn register(&mut self, path: &Path) -> io::Result<u64> {
-        if !path.is_absolute() || std::fs::symlink_metadata(path)?.is_symlink() {
-            return Err(invalid(
-                "Selected folder must be an absolute directory without a root symlink",
-            ));
-        }
-        let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+        let root = open_user_directory(path)?;
         if self.metadata_root.as_os_str().is_empty() {
             return Err(invalid("Metadata root is not configured"));
         }
@@ -311,11 +325,47 @@ impl ReplicaRoots {
                 identity: file_identity(&root.dir_metadata()?)?,
                 marker,
                 app_private_profile,
+                read_only: false,
             },
         );
         self.roots.insert(self.next, root);
         self.metadata.insert(self.next, db);
         Ok(self.next)
+    }
+
+    /// Open a user-selected directory for inspection only.
+    ///
+    /// The conversion preview must read a directory that has no replica marker
+    /// yet, so this handle skips marker creation and metadata entirely and
+    /// refuses every mutating command. The caller keeps ownership of the
+    /// private-storage exclusion (`native_folders::validate_selection`,
+    /// `SafNativeRoots.registerDirect`).
+    pub fn register_read_only(&mut self, path: &Path) -> io::Result<u64> {
+        let root = open_user_directory(path)?;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| invalid("Folder handle limit reached"))?;
+        self.guards.insert(
+            self.next,
+            ReplicaRootGuard {
+                path: path.to_path_buf(),
+                identity: file_identity(&root.dir_metadata()?)?,
+                marker: None,
+                app_private_profile: false,
+                read_only: true,
+            },
+        );
+        self.roots.insert(self.next, root);
+        Ok(self.next)
+    }
+
+    fn ensure_writable(&self, id: u64) -> io::Result<()> {
+        match self.guards.get(&id) {
+            Some(guard) if guard.read_only => Err(invalid("Selected folder is read-only")),
+            Some(_) => Ok(()),
+            None => Err(invalid("Selected folder handle is no longer available")),
+        }
     }
 
     pub fn release(&mut self, id: u64) -> io::Result<()> {
@@ -352,10 +402,13 @@ impl ReplicaRoots {
 
     fn check_health(&self, id: u64) -> io::Result<()> {
         let root = self.root(id)?;
-        let app_private_profile = self
-            .guards
-            .get(&id)
-            .is_some_and(|guard| guard.app_private_profile);
+        let guard = self.guards.get(&id);
+        if guard.is_some_and(|guard| guard.read_only) {
+            // A preview root has no marker by design; root() already revalidated
+            // that the same directory is still in place.
+            return Ok(());
+        }
+        let app_private_profile = guard.is_some_and(|guard| guard.app_private_profile);
         let marker = registered_marker_identity(root, app_private_profile)?;
         if marker.is_none() || marker != self.guards.get(&id).and_then(|guard| guard.marker.clone())
         {
@@ -365,6 +418,7 @@ impl ReplicaRoots {
     }
 
     fn acquire(&mut self, id: u64) -> io::Result<()> {
+        self.ensure_writable(id)?;
         if self.locks.contains_key(&id) {
             return Err(invalid("Replica root already locked"));
         }
@@ -421,6 +475,7 @@ impl ReplicaRoots {
     }
 
     fn initialize_replica(&mut self, id: u64, adopt_existing: bool) -> io::Result<()> {
+        self.ensure_writable(id)?;
         if self
             .guards
             .get(&id)
@@ -553,12 +608,16 @@ impl ReplicaRoots {
         result.sort_by(|a, b| a.name.cmp(&b.name));
         if path.is_empty() {
             result.retain(|entry| !self.is_metadata(id, &entry.name));
-            result.extend(
-                self.metadata
-                    .get(&id)
-                    .ok_or_else(|| invalid("Metadata unavailable"))?
-                    .entries()?,
-            );
+            // A read-only preview root keeps no private metadata, so there is
+            // nothing to merge; writable roots still fail closed without it.
+            if !self.guards.get(&id).is_some_and(|guard| guard.read_only) {
+                result.extend(
+                    self.metadata
+                        .get(&id)
+                        .ok_or_else(|| invalid("Metadata unavailable"))?
+                        .entries()?,
+                );
+            }
             result.sort_by(|a, b| a.name.cmp(&b.name));
         }
         Ok(result)
@@ -684,6 +743,7 @@ fn publish_exclusive(root: &Dir, temporary: &str, target: &str) -> io::Result<()
 
 impl ReplicaRoots {
     fn begin(&mut self, root_id: u64, path: &str, size: u64) -> io::Result<u64> {
+        self.ensure_writable(root_id)?;
         if path.is_empty() {
             return Err(invalid("Replacement path is empty"));
         }
@@ -868,6 +928,7 @@ impl ReplicaRoots {
     }
 
     fn make_directory(&self, id: u64, path: &str) -> io::Result<()> {
+        self.ensure_writable(id)?;
         if path.is_empty() {
             return Err(invalid("Directory path is empty"));
         }
@@ -879,6 +940,7 @@ impl ReplicaRoots {
     }
 
     fn remove(&self, id: u64, path: &str, directory: bool) -> io::Result<()> {
+        self.ensure_writable(id)?;
         if path.is_empty() {
             return Err(invalid("Removal path is empty"));
         }
@@ -899,6 +961,7 @@ impl ReplicaRoots {
     }
 
     fn remove_files(&self, id: u64, paths: &[String]) -> io::Result<()> {
+        self.ensure_writable(id)?;
         if paths.is_empty() || paths.len() > 4096 {
             return Err(invalid("Invalid removal batch"));
         }
@@ -929,6 +992,7 @@ impl ReplicaRoots {
     }
 
     fn flush(&self, id: u64, paths: &[String]) -> io::Result<()> {
+        self.ensure_writable(id)?;
         let root = self.root(id)?;
         for path in paths {
             if self.is_metadata(id, path) {
@@ -946,6 +1010,7 @@ impl ReplicaRoots {
     }
 
     fn copy(&mut self, id: u64, source: &str, target: &str) -> io::Result<()> {
+        self.ensure_writable(id)?;
         let before = self
             .stat(id, source)?
             .ok_or_else(|| invalid("Copy source missing"))?;
@@ -1015,6 +1080,10 @@ pub enum ReplicaStorageRequest {
     Register {
         root_path: String,
         metadata_prefixes: Vec<String>,
+        /// Inspection-only handle for a directory that has no replica marker yet.
+        /// Skips marker creation and private metadata, and refuses every write.
+        #[serde(default)]
+        read_only: Option<bool>,
     },
     Release {
         root_id: u64,
@@ -1110,9 +1179,16 @@ pub fn dispatch(
         ReplicaStorageRequest::Register {
             root_path,
             metadata_prefixes,
-        } => serde_json::json!(roots
-            .register_metadata(Path::new(&root_path), metadata_prefixes)
-            .map_err(|e| e.to_string())?),
+            read_only,
+        } => serde_json::json!(if read_only == Some(true) {
+            roots
+                .register_read_only(Path::new(&root_path))
+                .map_err(|e| e.to_string())?
+        } else {
+            roots
+                .register_metadata(Path::new(&root_path), metadata_prefixes)
+                .map_err(|e| e.to_string())?
+        }),
         ReplicaStorageRequest::Release { root_id } => {
             roots.release(root_id).map_err(|e| e.to_string())?;
             serde_json::Value::Null
@@ -1943,6 +2019,93 @@ mod tests {
         assert!(roots.commit(writer, None, false).is_err());
         roots.release(id).unwrap();
         assert!(!temp.path().join("old/file").exists());
+    }
+
+    #[test]
+    fn read_only_registration_inspects_a_markerless_directory() {
+        // A user-selected directory that already has files has no .stfolder yet.
+        // The conversion preview must read it without adopting or marking it.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("camera");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("photo.jpg"), [1, 2, 3]).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
+        let id = roots.register_read_only(&path).unwrap();
+        roots.check_health(id).unwrap();
+        assert_eq!(roots.list(id, "").unwrap().len(), 1);
+        assert_eq!(roots.read(id, "photo.jpg", 0, 3).unwrap(), [1, 2, 3]);
+        assert!(
+            !path.join(".stfolder").exists(),
+            "A preview must never write a replica marker into the user's directory"
+        );
+        roots.release(id).unwrap();
+    }
+
+    #[test]
+    fn read_only_registration_refuses_every_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("camera");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("photo.jpg"), [1, 2, 3]).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
+        let id = roots.register_read_only(&path).unwrap();
+        let attempts = [
+            roots.initialize_replica(id, true),
+            roots.begin(id, "new.txt", 1).map(|_| ()),
+            roots.make_directory(id, "folder"),
+            roots.remove(id, "photo.jpg", false),
+            roots.remove_files(id, &["photo.jpg".to_string()]),
+            roots.copy(id, "photo.jpg", "copy.jpg"),
+            roots.flush(id, &["photo.jpg".to_string()]),
+            roots.acquire(id),
+        ];
+        for attempt in attempts {
+            let error = attempt.expect_err("a preview root must refuse writes");
+            assert_eq!(error.to_string(), "Selected folder is read-only");
+        }
+        assert!(path.join("photo.jpg").exists());
+        assert!(!path.join("copy.jpg").exists());
+        assert!(!path.join("folder").exists());
+        assert!(!path.join(".stfolder").exists());
+    }
+
+    #[test]
+    fn read_only_registration_rejects_a_file_symlink_and_relative_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut roots = ReplicaRoots::new(state.path().to_path_buf(), [7u8; 32]);
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, [1]).unwrap();
+        assert!(roots.register_read_only(&file).is_err());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(temp.path(), &link).unwrap();
+            assert!(roots.register_read_only(&link).is_err());
+        }
+        assert!(roots.register_read_only(Path::new("relative/folder")).is_err());
+    }
+
+    #[test]
+    fn register_requests_default_to_a_writable_root() {
+        let read_only: ReplicaStorageRequest = serde_json::from_str(
+            r#"{ "operation": "register", "rootPath": "/synthetic", "metadataPrefixes": [], "readOnly": true }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_only,
+            ReplicaStorageRequest::Register { read_only: Some(true), .. }
+        ));
+        let writable: ReplicaStorageRequest = serde_json::from_str(
+            r#"{ "operation": "register", "rootPath": "/synthetic", "metadataPrefixes": [] }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            writable,
+            ReplicaStorageRequest::Register { read_only: None, .. }
+        ));
     }
 
     #[test]

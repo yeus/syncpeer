@@ -209,7 +209,7 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
           bytes: encodeBase64(bytes.subarray(start, start + 131072)) });
     },
   };
-  const openStorage = async (id: string) => {
+  const openStorage = async (id: string, mode?: "readOnly") => {
     const rootPath = String(await request({ method: "root", idValue: id }));
     // Android native roots are known case-insensitive; the private profile is
     // case-sensitive. Do not downgrade a known root to an assumed capability.
@@ -217,7 +217,8 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
       ? { caseSensitivity: "insensitive" as const, assumed: false }
       : { caseSensitivity: "sensitive" as const, assumed: false };
     return createNativeFilesystem(native, rootPath,
-      rootPath.startsWith("saf:") ? safBinary : binary, caseSensitivity);
+      rootPath.startsWith("saf:") ? safBinary : binary,
+      { caseSensitivity, readOnly: mode === "readOnly" });
   };
   const secret = (operation: string, value?: string) => request({ method: "secret", operation, secret: value });
   let sessionConfigurationRevision = 0;

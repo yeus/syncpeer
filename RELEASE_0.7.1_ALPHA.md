@@ -167,3 +167,78 @@ npm run test:android:peer:keepass-interrupt
 ```
 
 The device smoke test needs a booted emulator or device visible to `adb`.
+
+## Post-alpha.1 working-tree fixes (not tagged)
+
+These fixes are on the working tree after the alpha.1 evidence commits; no tag, push or
+publication was performed.
+
+- **All files provider root.** The `Syncpeer (all files)` root now merges metadata-only
+  remote entries into attached folders. Previously only browse-only folders used the remote
+  source, so the root showed only locally indexed files. An offline peer falls back to the
+  local index, and remote-only entries still open through the bounded preview cache.
+- **Withdrawn empty registrations.** A registration that no currently authorized session
+  offers and that has no live local files is hidden from the app's offline startup view and
+  from both provider roots. Registrations are retained deliberately, not deleted, so a
+  re-share restores the folder without losing credentials or identity; folders with local
+  bytes remain available under withdrawn local copies.
+- **KeePass persisted grant.** KeePass2Android's `AndroidContentStorage.OpenFileForRead`
+  throws `DocumentAccessRevokedException` only for the Android `SecurityException` message
+  "requires that you obtain access using ACTION_OPEN_DOCUMENT". KeePass calls
+  `TakePersistableUriPermission` for content URIs received through `ACTION_VIEW`, but
+  Syncpeer's Open with granted only temporary read permission. It now grants persistable read
+  plus write for writable files; directories and remote-only files stay read-only. The system
+  Files app can still deliver only that app's temporary grant, so KeePass's own Open database
+  picker or Syncpeer's Open with is the durable path. Emulator reproduction on API 36: launching
+  KeePass without a grant produced the exact SecurityException and
+  `DocumentAccessRevokedException`; a temporary grant displayed the short
+  `content://syncpeer-acceptance.kdbx` label, matching the reported first state, but
+  force-stopping the editor, KeePass or Syncpeer did not reproduce the delayed loss. With the
+  persistable flag KeePass logged `TakePersistableUriPermission` without error. The short
+  `content://name` label is KeePass's `GetDisplayName` query; when the grant is lost the query
+  throws and KeePass falls back to the full `ioc.Path`, so the URI only appears to change.
+  Upstream research identifies the likely trigger: Android 16 revokes a SAF document grant when
+  another app overwrites the file (GrapheneOS os-issue-tracker #7998), which is exactly what
+  Syncthing/Syncpeer does. KeePass2Android issues #3306 and #3331 describe the same short-to-full
+  URI and exception; PR #3344 is the durable fix using a persisted folder/tree grant and is still
+  open, so current 1.15-r6 lacks it. A persistable document grant is necessary for the first open
+  but cannot prevent the overwrite revocation. Provider-side auto-persist cannot substitute:
+  AOSP requires the receiving app to call `takePersistableUriPermission` on an offered persistable
+  exact/prefix grant. Native folders are not the recommended route.
+- **Background provider start no longer crashes.** When Syncpeer was not running, a provider request
+  from another app (for example KeePass reopening a recent database) cold-started it in the
+  background. `DocumentRuntimeService.ensureForeground()` then called `startForeground`, Android 12+
+  refused, and the exception escaped through a posted main-thread call and killed the app. The
+  denial is now handled there: a sanitized `native.document.foreground_denied` event is recorded and
+  the bound service keeps serving without foreground status. Other `IllegalStateException`s are still
+  thrown. Limit: without foreground status Android may still kill the process under memory pressure.
+- **Tree grant for Open with (implemented).** Open with sends a tree-based document URI plus a
+  persistable prefix tree `ClipData`. The opt-in `test:android:peer:keepass-tree` probe now launches
+  KeePass the way Open with does (grant on the intent) and passes with Syncpeer in the foreground and
+  force-stopped in the background. Control: a temporary grant, like a file manager sends, is lost
+  after KeePass restarts (the reported failure). Positive: the persisted tree grant reopens the
+  database after a KeePass restart. The earlier "Loading database…" stall was a probe artifact (a
+  background `Context.grantUriPermission` gave KeePass no usable grant), not the tree grant.
+  Correction: Syncpeer's own provider does not revoke grants when a peer replaces a file, so the
+  Android 16 overwrite revocation above does not apply to Syncpeer URIs; the persistable grant is
+  what fixes the reported loss, and the tree grant's extra benefit there is not demonstrated.
+- **Provider open-descriptor lifecycle.** `DocumentsProvider.shutdown()` no longer unbinds the
+  runtime or stops the proxy I/O thread while another app holds an open document descriptor.
+  Teardown is deferred until the last document is released. The KeePass source shows the
+  delayed revocation above is a grant issue, so this is separate hardening rather than the
+  confirmed cause.
+
+Focused checks on this tree (API 36 emulator `emulator-5554`, sandbox, 2026-12-01, uncommitted
+working tree): `scripts/test-document-filesystem.ts` 48/48, `scripts/test-app-state.ts` 49/49, app
+typecheck, ESLint on the changed scripts, `security:scan` and `git diff --check` pass. Gradle
+`testDebugUnitTest` for `DocumentTreeGrantTest`, `SafOpenWithPermissionsTest`,
+`DocumentProviderLifecycleTest` and `DocumentProviderFailureMessagesTest` 17/17;
+`connectedDebugAndroidTest` for `DocumentRuntimeServiceTest` 20/20.
+`SYNCPEER_KEEPASS_TREE_STATE=background npm run test:android:peer:keepass-tree` passed (the
+foreground-service denial was logged twice, no Syncpeer crash) and the foreground variant passed.
+`npm run test:android:peer:keepass` failed once (after the emulator reboot the peer showed no
+connection and the host edit never reached the provider; no crash or foreground denial in that
+window) and passed on an immediate rerun, so that post-reboot step is intermittent and unexplained.
+Earlier on this tree: `scripts/test-metadata-benchmark.ts` 1/1 and
+`scripts/test-service-favorite-sync.ts` 38/38. The full sandbox gate and device acceptance were not
+rerun; alpha.1 must not be treated as including these fixes.

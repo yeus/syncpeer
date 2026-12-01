@@ -1157,8 +1157,16 @@ class TauriAdapters {
   }
 
   private async forgetNativeFolder(nativeRootId: string): Promise<void> {
+    const rootId = nativeRootIdOf(nativeRootId);
+    // Android roots live in the plugin's persisted SAF/direct map. Forgetting the
+    // desktop file instead would leave a cancelled conversion mapped and refuse
+    // the same directory as overlapping on the next attempt.
+    if (this.platform === "android") {
+      await this.invokeWithLogging("syncpeer_android_forget_native_folder", { rootId });
+      return;
+    }
     await this.invokeWithLogging("syncpeer_native_folder_root", {
-      request: { action: "forget", folderId: nativeRootIdOf(nativeRootId) },
+      request: { action: "forget", folderId: rootId },
     });
   }
 

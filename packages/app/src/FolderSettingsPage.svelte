@@ -8,7 +8,8 @@
   let { folderId, folderLabel, encrypted, locked = true, passwordDraft, passwordSaved, passwordError, actionError,
     managedStorage, onBack, onOpenGeneralSettings, onUpdatePassword, onSavePassword, onClearPassword,
     onImport, peerId, onMigrate, onRelease, onSettingsSaved, command,
-    nativeFolderMode, chooseNativeFolder, forgetNativeFolder, onMigrateBackend }: {
+    nativeFolderMode, chooseNativeFolder, forgetNativeFolder, onMigrateBackend,
+    directFolderAccess }: {
     folderId: string;
     folderLabel: string;
     locked?: boolean;
@@ -29,6 +30,11 @@
     nativeFolderMode?: "picker" | "path";
     chooseNativeFolder?: (path?: string) => Promise<string>;
     forgetNativeFolder?: (nativeRootId: string) => Promise<void>;
+    directFolderAccess?: {
+      has: () => Promise<boolean>;
+      request: () => Promise<boolean>;
+      register: (path: string) => Promise<string>;
+    };
     onMigrateBackend: (folderId: string, target:
       { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string }) => Promise<void>;
     onRelease: (folderId: string, mode: "safe" | "dangerous", confirmedText: string) => Promise<void>;
@@ -57,6 +63,7 @@
   let conversion = $state<{ nativeRootId: string; planHash: string; counts: ConversionCounts;
     refusals: string[] } | null>(null);
   let importPassword = $state(""), importApproved = $state(false);
+  let directMode = $state(false), directPath = $state(""), allFilesAccess = $state<boolean | null>(null);
   let folder = $derived(status?.folders.find(value => value.id === folderId));
   let showPassword = $state(false);
 
@@ -185,11 +192,37 @@
     finally { busy = false; }
   }
 
-  async function previewConversion(folderId: string) {
-    busy = true; error = ""; conversion = null;
+  async function checkAllFilesAccess() {
+    if (!directFolderAccess) return;
+    try { allFilesAccess = await directFolderAccess.has(); }
+    catch { allFilesAccess = false; }
+  }
+
+  async function grantAllFilesAccess() {
+    if (!directFolderAccess) return;
+    try {
+      // Android settings cannot report the result back to this page, so a second
+      // tap re-reads the current grant instead of opening settings again.
+      if (await directFolderAccess.has()) { allFilesAccess = true; return; }
+      await directFolderAccess.request();
+      await checkAllFilesAccess();
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : "All-files access was not granted.";
+    }
+  }
+
+  async function previewConversion(folderId: string, directDirectory?: string) {
+    busy = true; error = "";
+    // A superseded preview keeps no mapping: a leftover root would make the same
+    // directory unusable for a retry because the overlap check refuses it.
+    const previousRoot = conversion?.nativeRootId;
+    conversion = null;
+    if (previousRoot) await forgetNativeFolder?.(previousRoot).catch(() => undefined);
     let nativeRootId: string | undefined;
     try {
-      nativeRootId = await chooseNativeFolder?.();
+      nativeRootId = directDirectory
+        ? await directFolderAccess?.register(directDirectory)
+        : await chooseNativeFolder?.();
       if (!nativeRootId) throw new Error("No directory was selected.");
       const preview = await command<{ planHash: string; counts: ConversionCounts; refusals: string[] }>({
         operation: "folderConversionPreview", id: folderId, nativeRootId,
@@ -489,6 +522,30 @@
             <button disabled={busy} onclick={() => void moveStorage(folder.id, "native")}>Move to a local directory</button>
           {:else if nativeFolderMode === "picker"}
             <button disabled={busy} onclick={() => void previewConversion(folder.id)}>Use an existing local folder</button>
+            {#if directFolderAccess}
+              <label><input type="checkbox" bind:checked={directMode}
+                onchange={() => { if (directMode) void checkAllFilesAccess(); }}
+                data-testid="conversion-direct-mode" /> Use a direct folder path (all-files access)</label>
+              {#if directMode}
+                <p>Android's system picker refuses some folders, such as Downloads itself. A direct path reads the
+                  directory with all-files access instead; the preview stays read-only.</p>
+                {#if allFilesAccess === true}
+                  <label>Absolute directory path
+                    <input bind:value={directPath} data-testid="conversion-direct-path"
+                      placeholder="/storage/emulated/0/Download" />
+                  </label>
+                  <button disabled={busy || !directPath.trim()} data-testid="conversion-direct-preview"
+                    onclick={() => void previewConversion(folder.id, directPath.trim())}>Preview this directory</button>
+                {:else if allFilesAccess === false}
+                  <p>Syncpeer needs all-files access for a direct path. Allow it in the system settings, then
+                    tap this button again.</p>
+                  <button type="button" disabled={busy} data-testid="conversion-direct-grant"
+                    onclick={() => void grantAllFilesAccess()}>Grant all-files access</button>
+                {:else}
+                  <p>Checking all-files access…</p>
+                {/if}
+              {/if}
+            {/if}
             {#if conversion}
               <div data-testid="folder-conversion-preview">
                 <h3>Merge preview</h3>

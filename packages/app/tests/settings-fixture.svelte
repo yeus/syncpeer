@@ -28,6 +28,7 @@
   let generationLoggerBroken = $state(false);
   let biometricStatusChecks = $state(0);
   let conversionRefusal = $state(false);
+  let allFilesAccess = $state(false);
   let caseWarning = $state(false);
   let calls = $state<Record<string, unknown>[]>([]);
   let profile = $state({ ...defaultProfileSettings(), folders: {
@@ -138,6 +139,14 @@
     onClearPassword={async id => { password = ""; folderLocked = true; record({ operation: "clearFolderPassword", folderId: id }); }}
     onImport={async () => {}} onMigrate={async (id, target) => { record({ operation: "migrate", folderId: id, target }); }}
     nativeFolderMode="picker" chooseNativeFolder={async () => "synthetic-native-root"}
+    directFolderAccess={{
+      has: async () => { record({ operation: "hasAllFilesAccess" }); return allFilesAccess; },
+      request: async () => { record({ operation: "requestAllFilesAccess" }); allFilesAccess = true; return true; },
+      register: async path => {
+        record({ operation: "registerDirectFolder", path });
+        return "synthetic-direct-root";
+      },
+    }}
     forgetNativeFolder={async nativeRootId => {
       document.body.dataset.forgotRoot = nativeRootId;
       record({ operation: "forgetNativeFolder", nativeRootId });

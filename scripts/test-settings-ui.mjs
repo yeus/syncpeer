@@ -171,6 +171,33 @@ async function runSettingsUiTest(browser) {
   assert.equal(await browser.$("[data-testid='folder-conversion-confirm']").isEnabled(), false);
   await click("[data-testid='folder-conversion-cancel']");
 
+  // A directory the system picker refuses (Downloads itself) is reachable through
+  // an explicit all-files direct path; the preview still runs read-only.
+  await clickText("Use an existing local folder");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  await click("[data-testid='conversion-direct-mode']");
+  await waitFor("[data-testid='conversion-direct-grant']");
+  assert.equal(await browser.$("[data-testid='conversion-direct-path']").isExisting(), false,
+    "a direct path is only offered after all-files access");
+  await click("[data-testid='conversion-direct-grant']");
+  await waitFor("[data-testid='conversion-direct-path']");
+  await browser.$("[data-testid='conversion-direct-path']").setValue("/storage/emulated/0/Download");
+  await browser.execute(() => { delete document.body.dataset.forgotRoot; });
+  await click("[data-testid='conversion-direct-preview']");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  await browser.waitUntil(async () => await browser.execute(() => document.body.dataset.forgotRoot) ===
+    "synthetic-native-root", { timeout: 15_000,
+      timeoutMsg: "A superseded SAF preview must not leave its root mapped." });
+  const directCalls = await calls();
+  assert.equal(directCalls.some(call => call.operation === "requestAllFilesAccess"), true);
+  assert.equal(directCalls.findLast(call => call.operation === "registerDirectFolder").path,
+    "/storage/emulated/0/Download");
+  assert.equal(directCalls.findLast(call => call.operation === "folderConversionPreview").nativeRootId,
+    "synthetic-direct-root");
+  await click("[data-testid='folder-conversion-cancel']");
+  await browser.waitUntil(async () => await browser.execute(() => document.body.dataset.forgotRoot) ===
+    "synthetic-direct-root", { timeout: 15_000, timeoutMsg: "Cancelling must forget the direct root mapping." });
+
   await back();
   console.log("Passed: folder conversion preview, explicit confirmation, cancellation and refusal blocking are wired.");
   console.log("Passed: folder menu scopes passwords, policies and exclusions to the selected folder.");

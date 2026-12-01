@@ -4536,7 +4536,9 @@ async fn syncpeer_android_register_native_direct_folder(
     }
 }
 
-#[tauri::command]
+// The UI passes `rootId`; keep the camelCase argument contract explicit instead
+// of relying on the framework default so the plugin store is actually forgotten.
+#[tauri::command(rename_all = "camelCase")]
 async fn syncpeer_android_forget_native_folder(
     app: tauri::AppHandle,
     root_id: String,

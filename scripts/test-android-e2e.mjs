@@ -4702,13 +4702,17 @@ const main = async () => {
     });
     return;
   }
-  if (hasArgument("--peer-keepass")) {
+  if (hasArgument("--peer-keepass") || hasArgument("--peer-keepass-tree")) {
     await preparePeerPowerCutSession();
     await runKeepassAcceptance({
       runAdb, wait, captureUiHierarchy, recoverEmulatorAnr, nodeBounds,
       tapDocumentUiText, tapDocumentUiContentDescription, editorCommand,
       scanPeerFolder, peerHostFolder, peerGuiUrl, peerApiKey, targetFolderId, targetFolderTitle,
       listCachedFiles: () => freshDocumentCommand({ operation: "folderFiles", folderId: targetFolderId }),
+      treeGrantOnly: hasArgument("--peer-keepass-tree"),
+      appPackage: packageName,
+      editorPackage,
+      syncpeerState: process.env.SYNCPEER_KEEPASS_TREE_STATE ?? "foreground",
       rebootAndReconnect: async () => {
         runAdb(["reboot"], 10_000);
         await waitForAndroidBoot();

@@ -2,6 +2,7 @@ package dev.syncpeer.synthetic.editor
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
@@ -110,6 +111,10 @@ class EditorCommandProvider : ContentProvider() {
         ).toString()
       }
       "stat" -> (tree != null && validName(name) && findChild(tree, name) != null).toString()
+      "documentUri" -> {
+        require(tree != null && validName(name)) { "A granted tree and safe file name are required" }
+        checkNotNull(findChild(tree, name)) { "Synthetic document is missing" }.toString()
+      }
       "mimeTypes" -> {
         require(tree != null && validName(name)) { "A granted tree and safe file name are required" }
         val document = checkNotNull(findChild(tree, name)) { "Synthetic document is missing" }

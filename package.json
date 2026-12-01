@@ -69,6 +69,7 @@
     "test:android:peer:recovery": "SYNCPEER_ANDROID_PEER_POWER_CUT_ONLY=1 node --import tsx scripts/test-android-peer.ts",
     "test:android:peer:playback": "SYNCPEER_ANDROID_PEER_PLAYBACK_ONLY=1 node --import tsx scripts/test-android-peer.ts",
     "test:android:peer:keepass": "SYNCPEER_ANDROID_PEER_KEEPASS_ONLY=1 node --import tsx scripts/test-android-peer.ts",
+    "test:android:peer:keepass-tree": "SYNCPEER_ANDROID_PEER_KEEPASS_TREE_ONLY=1 node --import tsx scripts/test-android-peer.ts",
     "test:android:peer:conversion": "SYNCPEER_ANDROID_PEER_API=36 SYNCPEER_ANDROID_PEER_CONVERSION_ONLY=1 node --import tsx scripts/test-android-peer.ts",
     "test:android:peer:keepass-interrupt": "SYNCPEER_ANDROID_PEER_KEEPASS_INTERRUPT_ONLY=1 node --import tsx scripts/test-android-peer.ts",
     "test:keepass:recovery": "npm run build:core && node --import tsx --test scripts/test-keepass-recovery.ts",

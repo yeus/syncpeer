@@ -101,6 +101,18 @@ class DocumentRuntimeServiceTest {
       val downloadUri = DocumentsContract.buildDocumentUri(authority, downloadedId)
       resolver.openInputStream(downloadUri)!!.use { assertArrayEquals(byteArrayOf(1, 2, 3, 4), it.readBytes()) }
       assertTrue("SAF parent-child lookup must use canonical folder/path IDs", DocumentsContract.isChildDocument(resolver, folderUri, downloadUri))
+      // A tree-based document URI is the durable-grant form used by Open with.
+      val treeUri = DocumentsContract.buildTreeDocumentUri(authority, folder)
+      assertEquals(folder, DocumentsContract.getTreeDocumentId(treeUri))
+      val treeDownloadUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, downloadedId)
+      assertEquals(downloadedId, DocumentsContract.getDocumentId(treeDownloadUri))
+      resolver.openInputStream(treeDownloadUri)!!.use { assertArrayEquals(byteArrayOf(1, 2, 3, 4), it.readBytes()) }
+      val treeChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, folder)
+      resolver.query(treeChildren, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)!!.use { cursor ->
+        val ids = mutableListOf<String>()
+        while (cursor.moveToNext()) ids.add(cursor.getString(0))
+        assertTrue("Tree child listing must contain the canonical document ID", ids.contains(downloadedId))
+      }
       // Regression: opening a downloaded document from a third-party editor must
       // not remove it from DocumentsProvider or invalidate its encrypted copy.
       resolver.openFileDescriptor(downloadUri, "rw")!!.use { descriptor ->

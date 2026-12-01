@@ -504,9 +504,6 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
 
   companion object {
     private const val ROOT_ID = "syncpeer"
-    private const val ROOT_DOCUMENT_ID = "syncpeer-root"
     private const val LOCAL_ROOT_ID = "syncpeer-local"
-    private const val LOCAL_ROOT_DOCUMENT_ID = "syncpeer-local-root"
-    private const val LOCAL_SCOPE_PREFIX = "local/"
   }
 }

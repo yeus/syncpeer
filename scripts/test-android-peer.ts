@@ -285,20 +285,21 @@ const main = async (): Promise<void> => {
   const playbackOnly = process.env.SYNCPEER_ANDROID_PEER_PLAYBACK_ONLY === "1";
   const keepassOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_ONLY === "1";
   const keepassInterruptOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_INTERRUPT_ONLY === "1";
+  const keepassTreeOnly = process.env.SYNCPEER_ANDROID_PEER_KEEPASS_TREE_ONLY === "1";
   const conversionOnly = process.env.SYNCPEER_ANDROID_PEER_CONVERSION_ONLY === "1";
   const passwordStabilityOnly = process.env.SYNCPEER_ANDROID_PEER_PASSWORD_STABILITY_ONLY === "1";
   const connectionOnly = ["CONNECTION_ONLY", "STARTUP_ONLY", "LATENCY_ONLY"]
     .some(flag => process.env["SYNCPEER_ANDROID_PEER_" + flag] === "1");
   const unlockOnly = process.env.SYNCPEER_ANDROID_PEER_UNLOCK_ONLY === "1";
-  const requiresEditor = keepassOnly || keepassInterruptOnly || playbackOnly || unlockOnly ||
+  const requiresEditor = keepassOnly || keepassInterruptOnly || keepassTreeOnly || playbackOnly || unlockOnly ||
     !(approvalOnly || switchApproval || conversionOnly || connectionOnly || passwordStabilityOnly);
   // Host-initiated connections could make acceptance pass without Android
   // dispatching the outbound pairing request.
   const outboundOnly = approvalOnly || switchApproval || discoveryMode !== "direct" ||
     process.env.SYNCPEER_ANDROID_PEER_OUTBOUND_ONLY === "1";
   try {
-    const keepassApk = keepassOnly ? await getKeepassApk(root) : null;
-    if (keepassOnly || keepassInterruptOnly) console.log("Independent KDBX validator:", checkKeepassCli());
+    const keepassApk = keepassOnly || keepassTreeOnly ? await getKeepassApk(root) : null;
+    if (keepassOnly || keepassInterruptOnly || keepassTreeOnly) console.log("Independent KDBX validator:", checkKeepassCli());
     emulator = await startEmulator();
     uninstallIfPresent(editorPackage);
     uninstallIfPresent("dev.syncpeer.plugin.android.test");
@@ -352,7 +353,7 @@ const main = async (): Promise<void> => {
       publicNetwork: false,
       encryptedFolderType: "sendreceive",
       includeBlob: false,
-      prepareEncryptedShare: keepassOnly || keepassInterruptOnly
+      prepareEncryptedShare: keepassOnly || keepassInterruptOnly || keepassTreeOnly
         ? directory => createKeepassFixture(path.join(directory, keepassFilename))
         : undefined,
     });
@@ -401,15 +402,16 @@ const main = async (): Promise<void> => {
       console.log("Android existing-directory conversion and two-way peer sync passed.");
       return;
     }
-    if (keepassOnly || keepassInterruptOnly) {
+    if (keepassOnly || keepassInterruptOnly || keepassTreeOnly) {
       // The fixture is present before the Syncthing process starts, so the
       // first index scan includes it without racing folder initialization.
       await waitForHostIndex(fixture.syncGuiUrl, fixture.apiKey, fixture.fixture.encryptedFolderId,
         fs.statSync(path.join(fixture.encryptedSharePath, keepassFilename)).size);
-      await runPhase(keepassInterruptOnly ? "--peer-keepass-interrupt" : "--peer-keepass", {
-        ...env, SYNCPEER_KEEPASS_DEVICE_ID: deviceId,
-      });
-      console.log(keepassInterruptOnly ? "Android interrupted KDBX SAF write acceptance passed."
+      const keepassPhase = keepassTreeOnly ? "--peer-keepass-tree"
+        : keepassInterruptOnly ? "--peer-keepass-interrupt" : "--peer-keepass";
+      await runPhase(keepassPhase, { ...env, SYNCPEER_KEEPASS_DEVICE_ID: deviceId });
+      console.log(keepassTreeOnly ? "KeePass tree-grant acceptance passed."
+        : keepassInterruptOnly ? "Android interrupted KDBX SAF write acceptance passed."
         : "KeePass2Android real-peer acceptance passed.");
       return;
     }
@@ -643,7 +645,7 @@ const main = async (): Promise<void> => {
           .filter(line => /AndroidRuntime|FATAL EXCEPTION|chromium|Tauri\/Console|WebViewFactory|crash/i.test(line))
           .slice(-60).join("\n");
         console.error("Android failure log:", failureLog);
-        if (keepassOnly || keepassInterruptOnly) {
+        if (keepassOnly || keepassInterruptOnly || keepassTreeOnly) {
           const pickerLog = diagnosticAdb(["logcat", "-d", "-t", "4000"]).split("\n")
             .filter(line => /DocumentsUI|DocumentsProvider|DocumentsContract|RootsCache|PickActivity|KP2A|FileNotFoundException/i.test(line))
             .slice(-60).join("\n");

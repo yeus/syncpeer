@@ -12,7 +12,7 @@ export const runKeepassAcceptance = async ({
   runAdb, wait, captureUiHierarchy, recoverEmulatorAnr, nodeBounds,
   tapDocumentUiText, tapDocumentUiContentDescription, editorCommand,
   scanPeerFolder, peerHostFolder, peerGuiUrl, peerApiKey, targetFolderId, targetFolderTitle,
-  rebootAndReconnect, listCachedFiles,
+  rebootAndReconnect, listCachedFiles, treeGrantOnly = false, appPackage, editorPackage, syncpeerState = "foreground",
 }) => {
   if (!peerHostFolder || !peerGuiUrl || !peerApiKey ||
       runAdb(["shell", "getprop", "ro.kernel.qemu"]).trim() !== "1") {
@@ -167,16 +167,19 @@ export const runKeepassAcceptance = async ({
   const providerDigest = (name = keepassFilename) => editorCommand("digest", name);
   const expectProvider = () => eventually("SAF published the exact host KDBX bytes",
     () => editorCommand("stat", keepassFilename) === "true" && providerDigest() === hostDigest());
+  const openRecent = async (timeout = 15_000) => {
+    const recent = await find([resource("pass_ok"),
+      node => node.includes(`package="${keepassPackage}"`) && /text="[^"]*syncpeer-acceptance\.kdbx[^"]*"/.test(node)],
+    "previously opened database (no picker)", false, timeout);
+    if (!resource("pass_ok")(recent)) {
+      await find([node => node === recent || (node.includes(`package="${keepassPackage}"`) &&
+        /text="[^"]*syncpeer-acceptance\.kdbx[^"]*"/.test(node))], "recent database", true, timeout);
+    }
+  };
   const restartAndUnlock = async () => {
     runAdb(["shell", "am", "force-stop", keepassPackage]);
     launch();
-    const recent = await find([resource("pass_ok"),
-      node => node.includes(`package="${keepassPackage}"`) && /text="[^"]*syncpeer-acceptance\.kdbx[^"]*"/.test(node)],
-    "previously opened database (no picker)", false);
-    if (!resource("pass_ok")(recent)) {
-      await find([node => node === recent || (node.includes(`package="${keepassPackage}"`) &&
-        /text="[^"]*syncpeer-acceptance\.kdbx[^"]*"/.test(node))], "recent database");
-    }
+    await openRecent();
     await unlock();
   };
   const peerDevice = process.env.SYNCPEER_KEEPASS_DEVICE_ID;
@@ -206,6 +209,98 @@ export const runKeepassAcceptance = async ({
     if (!local || local.deleted || !local.version) throw new Error("Synthetic host has no indexed database version.");
     return JSON.stringify(local.version);
   };
+
+  if (treeGrantOnly) {
+    if (!["foreground", "background"].includes(syncpeerState)) {
+      throw new Error("Tree-grant probe state must be foreground or background.");
+    }
+    await expectProvider();
+    // The provider must serve KeePass whether Syncpeer is visible or not
+    // running at all. Background mode force-stops Syncpeer so the next
+    // provider request cold-starts it as a background content-provider
+    // process, where Android denies foreground-service promotion. Force-stop
+    // also drops temporary URI grants, so it runs before each open; reopens
+    // rely only on the grants KeePass persisted.
+    const placeSyncpeer = async () => {
+      if (syncpeerState === "foreground") {
+        runAdb(["shell", "monkey", "-p", appPackage, "1"]);
+        await wait(1_500);
+        return;
+      }
+      runAdb(["shell", "am", "force-stop", appPackage]);
+      await wait(1_000);
+    };
+    // `logcat -c` also clears the crash buffer, so check before every clear.
+    const assertSyncpeerAlive = async () => {
+      const crashes = await runAdb(["logcat", "-d", "-b", "crash"]);
+      if (crashes.includes(`Process: ${appPackage},`) ||
+          crashes.includes("ForegroundServiceStartNotAllowedException")) {
+        throw new Error(`Syncpeer crashed while serving KeePass (${syncpeerState}).`);
+      }
+    };
+    runAdb(["logcat", "-b", "all", "-c"]);
+    // A lost grant surfaces as revoked access or, once the provider is no
+    // longer visible to KeePass, as a missing content provider.
+    const hasAccessFailure = async () => {
+      const log = await runAdb(["logcat", "-d"]);
+      return /DocumentAccessRevokedException|requires that you obtain access using ACTION_OPEN_DOCUMENT|No content provider: content:\/\/[^ ]*\.documents\//
+        .test(log);
+    };
+    const resetKeepass = () => runAdb(["shell", "pm", "clear", keepassPackage]);
+    // First open: the editor launches KeePass with the grant on the intent,
+    // like Syncpeer's Open with, using the tree-based document URI (the only
+    // form the editor may re-grant). Reopen: KeePass is started directly, as
+    // it reopens a recent database hours later, and must rely on a grant it
+    // persisted.
+    const openWithKeepass = async ({ tree, persistable }) => {
+      const uri = await editorCommand("documentUri", keepassFilename);
+      runAdb(["shell", "am", "start", "-W", "-n", `${editorPackage}/.GrantActivity`,
+        "--es", "openKeepass", uri, "--ez", "tree", String(tree), "--ez", "persistable", String(persistable)]);
+      return uri;
+    };
+    const startKeepass = (uri) => runAdb(["shell", "am", "start", "-W",
+      "-a", "android.intent.action.VIEW", "-d", uri, "-t", "application/octet-stream",
+      "-n", `${keepassPackage}/crc64c98c008c0cd742cb.SelectCurrentDbActivity`]);
+    const restartKeepass = async (uri) => {
+      runAdb(["shell", "am", "force-stop", keepassPackage]);
+      await assertSyncpeerAlive();
+      runAdb(["shell", "logcat", "-c"]);
+      await placeSyncpeer();
+      startKeepass(uri);
+    };
+    // Negative control: a temporary grant, as a file manager sends, is lost
+    // when KeePass restarts. This is the reported loss of access.
+    await resetKeepass();
+    await placeSyncpeer();
+    const temporaryUri = await openWithKeepass({ tree: false, persistable: false });
+    await unlock();
+    await assertEntry("initial-fixture");
+    // Background mode must actually exercise the denial, not a lucky allowance.
+    if (syncpeerState === "background" && !(await runAdb(["logcat", "-d", "-b", "all"]))
+      .includes(`Background started FGS: Disallowed [callingPackage: ${appPackage};`)) {
+      throw new Error("Background probe did not exercise the foreground-service denial.");
+    }
+    await restartKeepass(temporaryUri);
+    await wait(4_000);
+    if (!await hasAccessFailure()) {
+      throw new Error("Temporary-grant negative control did not lose access after a KeePass restart.");
+    }
+    // Positive: Syncpeer's persistable tree grant survives the restart.
+    await resetKeepass();
+    await placeSyncpeer();
+    const treeDocumentUri = await openWithKeepass({ tree: true, persistable: true });
+    await unlock();
+    await assertEntry("initial-fixture");
+    await restartKeepass(treeDocumentUri);
+    await unlock();
+    await assertEntry("initial-fixture");
+    if (await hasAccessFailure()) {
+      throw new Error("KeePass lost access despite the persisted tree grant.");
+    }
+    await assertSyncpeerAlive();
+    console.log(`KeePass tree-grant probe passed (${syncpeerState}): temporary grant is lost, persisted tree grant reopens.`);
+    return;
+  }
 
   await expectProvider();
   launch();

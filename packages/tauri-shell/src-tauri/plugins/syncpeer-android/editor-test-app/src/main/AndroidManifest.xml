@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <queries>
+    <!-- The tree-grant probe launches KeePass2Android like Syncpeer's Open with. -->
+    <package android:name="keepass2android.keepass2android_nonet" />
+  </queries>
   <application
     android:allowBackup="false"
     android:label="Syncpeer synthetic document editor"

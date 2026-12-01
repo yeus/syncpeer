@@ -341,12 +341,23 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         val result = activity.applicationContext.contentResolver.call(uri, "syncpeerDocumentCommand", request.toString(), null)
         if (show) {
           val metadata = JSONObject(checkNotNull(result?.getString("result"))).getJSONObject("result")
-          val document = DocumentsContract.buildDocumentUri("${activity.packageName}.documents", request.getString("id"))
+          val canonicalId = metadata.getString("id")
           val directory = metadata.getBoolean("directory")
           val mime = if (directory) DocumentsContract.Document.MIME_TYPE_DIR else guessMimeType(metadata.getString("name"))
+          val authority = "${activity.packageName}.documents"
+          val treeId = treeDocumentId(canonicalId, directory)
+          val treeUri = treeId?.let { DocumentsContract.buildTreeDocumentUri(authority, it) }
+          val document = if (treeUri == null) DocumentsContract.buildDocumentUri(authority, canonicalId)
+            else DocumentsContract.buildDocumentUriUsingTree(treeUri, canonicalId)
+          // Keep the grant after the launching task dies; editors such as
+          // KeePass2Android persist this URI and reopen it hours later. The
+          // tree grant covers the containing folder, so replacing the file
+          // does not revoke the editor's persistent access.
+          val grantFlags = safOpenWithFlags(directory,
+            !previewStale && metadata.optBoolean("available", true), treeGrant = treeUri != null)
           val intent = Intent(Intent.ACTION_VIEW).setDataAndType(document, mime)
-            .addFlags(if (previewStale) Intent.FLAG_GRANT_READ_URI_PERMISSION
-              else Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            .addFlags(grantFlags)
+          if (treeUri != null) intent.clipData = ClipData.newRawUri("Syncpeer folder", treeUri)
           activity.runOnUiThread {
             try {
               activity.startActivity(if (directory) intent else Intent.createChooser(intent, "Open with"))
@@ -1151,10 +1162,20 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       val uri = target.uri
       val mimeType =
         if (target.isDirectory) "vnd.android.document/directory" else guessMimeType(target.name ?: "")
+      // Editors keep this URI across restarts; a temporary ACTION_VIEW grant
+      // is revoked with the launching task and surfaces as access revoked.
+      val treeUri = Uri.parse(args.treeUri)
+      val persistedTree = activity.contentResolver.persistedUriPermissions.any {
+        it.uri == treeUri && it.isReadPermission
+      }
+      val grantFlags = safOpenWithFlags(target.isDirectory,
+        !target.isDirectory && runCatching { target.canWrite() }.getOrDefault(false),
+        treeGrant = persistedTree)
       val viewIntent =
         Intent(Intent.ACTION_VIEW)
           .setDataAndType(uri, mimeType)
-          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          .addFlags(grantFlags)
+      if (persistedTree) viewIntent.clipData = ClipData.newRawUri("Syncpeer folder", treeUri)
 
       val resolved =
         activity.packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -1162,7 +1183,7 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         activity.grantUriPermission(
           info.activityInfo.packageName,
           uri,
-          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+          grantFlags,
         )
       }
 

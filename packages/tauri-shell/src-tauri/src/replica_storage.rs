@@ -40,16 +40,41 @@ struct ReplicaRootGuard {
     read_only: bool,
 }
 
+/// Identity used to detect a replaced folder or marker.
+///
+/// Only the inode is significant. Android renumbers block-device and FUSE
+/// mounts on reboot, notably after a system update, while every file stays in
+/// place. A different volume mounted at the same path already gets its own
+/// metadata database, because that database is keyed by the path.
 fn file_identity(metadata: &Metadata) -> io::Result<String> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
-        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+        Ok(format!("inode:{}", metadata.ino()))
     }
     #[cfg(not(unix))]
     {
         Ok(format!("{:?}", metadata.created()?))
     }
+}
+
+/// Whether a stored identity names the current folder or marker. Earlier
+/// releases stored "device:inode"; such a record matches on its inode alone.
+pub(crate) fn stored_identity_matches(stored: &[u8], current: &str) -> bool {
+    if stored == current.as_bytes() {
+        return true;
+    }
+    let Some(inode) = current.strip_prefix("inode:") else {
+        return false;
+    };
+    std::str::from_utf8(stored)
+        .ok()
+        .and_then(|legacy| legacy.split_once(':'))
+        .is_some_and(|(device, legacy_inode)| {
+            !device.is_empty()
+                && device.bytes().all(|byte| byte.is_ascii_digit())
+                && legacy_inode == inode
+        })
 }
 
 fn marker_identity(root: &Dir) -> io::Result<Option<String>> {
@@ -213,13 +238,14 @@ fn check_relative(root: &Dir, relative: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Opaque change token for a file. Like `file_identity`, it leaves out the
+/// device number, which Android renumbers on reboot over unchanged files.
 fn revision(metadata: &Metadata) -> String {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            metadata.dev(),
+            "{}:{}:{}:{}:{}:{}",
             metadata.ino(),
             metadata.len(),
             metadata.mtime(),
@@ -308,8 +334,13 @@ impl ReplicaRoots {
         let expected = db.get("marker", "identity")?;
         let marker = registered_marker_identity(&root, app_private_profile)?;
         if let Some(expected) = expected {
-            if marker.as_ref().map(|value| value.as_bytes()) != Some(expected.as_slice()) {
-                return Err(invalid("Replica folder marker unavailable or replaced"));
+            match &marker {
+                Some(marker) if stored_identity_matches(&expected, marker) => {
+                    if expected != marker.as_bytes() {
+                        db.put("marker", "identity", marker.as_bytes(), 0)?;
+                    }
+                }
+                _ => return Err(invalid("Replica folder marker unavailable or replaced")),
             }
         } else if let Some(marker) = &marker {
             db.put("marker", "identity", marker.as_bytes(), 0)?;
@@ -1899,6 +1930,87 @@ mod tests {
         again
             .register_metadata(&profile, vec![".syncpeer-".into()])
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_renumbering_keeps_folder_metadata_but_not_replaced_inodes() {
+        use cap_std::fs::MetadataExt;
+        let private = tempfile::tempdir().unwrap();
+        let metadata = private.path().join("metadata");
+        let folder = private
+            .path()
+            .join("documents/0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&folder).unwrap();
+        let key = [7u8; 32];
+        let mut roots = ReplicaRoots::new(metadata.clone(), key);
+        let id = roots
+            .register_metadata(&folder, vec![".syncpeer-".into()])
+            .unwrap();
+        roots.initialize_replica(id, false).unwrap();
+        roots
+            .metadata
+            .get(&id)
+            .unwrap()
+            .put("private", ".syncpeer-vault-record", b"keep", 0)
+            .unwrap();
+        drop(roots);
+
+        // Earlier releases stored "device:inode". An OS update can renumber
+        // the block device under unchanged files.
+        let root = Dir::open_ambient_dir(&folder, cap_std::ambient_authority()).unwrap();
+        let root_metadata = root.dir_metadata().unwrap();
+        let marker_metadata = root.symlink_metadata(".stfolder").unwrap();
+        let current = file_identity(&root_metadata).unwrap();
+        let store_legacy = |root_inode: u64| {
+            let db = MetadataDatabase::open(&metadata, &folder, &current, &key).unwrap();
+            let legacy = |inode: u64| format!("{}:{}", root_metadata.dev() + 1, inode);
+            db.put("system", "root", legacy(root_inode).as_bytes(), 0)
+                .unwrap();
+            db.put(
+                "marker",
+                "identity",
+                legacy(marker_metadata.ino()).as_bytes(),
+                0,
+            )
+            .unwrap();
+        };
+
+        store_legacy(root_metadata.ino());
+        let mut reopened = ReplicaRoots::new(metadata.clone(), key);
+        let id = reopened
+            .register_metadata(&folder, vec![".syncpeer-".into()])
+            .unwrap();
+        reopened.check_health(id).unwrap();
+        assert_eq!(
+            reopened
+                .metadata
+                .get(&id)
+                .unwrap()
+                .get("private", ".syncpeer-vault-record")
+                .unwrap()
+                .unwrap(),
+            b"keep"
+        );
+        drop(reopened);
+        {
+            // The accepted legacy records are rewritten in the current format.
+            let db = MetadataDatabase::open(&metadata, &folder, &current, &key).unwrap();
+            assert_eq!(
+                db.get("system", "root").unwrap().unwrap(),
+                current.as_bytes()
+            );
+            assert_eq!(
+                db.get("marker", "identity").unwrap().unwrap(),
+                marker_identity(&root).unwrap().unwrap().as_bytes()
+            );
+        }
+
+        // A different inode still means a replaced folder.
+        store_legacy(root_metadata.ino() + 1);
+        assert!(ReplicaRoots::new(metadata, key)
+            .register_metadata(&folder, vec![".syncpeer-".into()])
+            .is_err());
     }
 
     #[test]

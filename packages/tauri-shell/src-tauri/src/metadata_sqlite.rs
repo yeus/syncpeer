@@ -190,8 +190,16 @@ impl MetadataDatabase {
             .optional()
             .map_err(error)?;
         if let Some(stored) = stored {
-            if stored != identity.as_bytes() {
+            if !crate::replica_storage::stored_identity_matches(&stored, identity) {
                 return Err(error("selected folder identity changed"));
+            }
+            if stored != identity.as_bytes() {
+                transaction
+                    .execute(
+                        "UPDATE records SET value = ? WHERE namespace = 'system' AND id = 'root'",
+                        [identity.as_bytes()],
+                    )
+                    .map_err(error)?;
             }
         } else {
             if initialized.exists() {

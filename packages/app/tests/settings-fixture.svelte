@@ -167,6 +167,10 @@
         record({ operation: "registerDirectFolder", path });
         return "synthetic-direct-root";
       },
+      suggestions: [
+        { label: "Synthetic downloads", path: "/storage/emulated/0/Download" },
+        { label: "Synthetic documents", path: "/storage/emulated/0/Documents" },
+      ],
     }}
     forgetNativeFolder={async nativeRootId => {
       document.body.dataset.forgotRoot = nativeRootId;

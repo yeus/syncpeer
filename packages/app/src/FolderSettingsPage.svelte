@@ -34,6 +34,7 @@
       has: () => Promise<boolean>;
       request: () => Promise<boolean>;
       register: (path: string) => Promise<string>;
+      suggestions: ReadonlyArray<{ label: string; path: string }>;
     };
     /** The connected peer's file list for this folder, or null without a connection. */
     listPeerFiles?: (folderId: string) => Promise<PeerListing | null>;
@@ -531,10 +532,16 @@
                 <p>Android's system picker refuses some folders, such as Downloads itself. A direct path reads the
                   directory with all-files access instead; the preview stays read-only.</p>
                 {#if allFilesAccess === true}
+                  <datalist id="direct-path-suggestions" data-testid="conversion-direct-path-suggestions">
+                    {#each directFolderAccess.suggestions as suggestion (suggestion.path)}
+                      <option value={suggestion.path}>{suggestion.label}</option>
+                    {/each}
+                  </datalist>
                   <label>Absolute directory path
                     <input bind:value={directPath} data-testid="conversion-direct-path"
-                      placeholder="/storage/emulated/0/Download" />
+                      list="direct-path-suggestions" placeholder="/storage/emulated/0/Download" />
                   </label>
+                  <p class="hint">Choose a common folder or enter another absolute path.</p>
                   <button disabled={busy || !directPath.trim()} data-testid="conversion-direct-preview"
                     onclick={() => void previewConversion(folder.id, directPath.trim())}>Preview this directory</button>
                 {:else if allFilesAccess === false}

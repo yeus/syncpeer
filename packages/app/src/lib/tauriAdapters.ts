@@ -1213,6 +1213,7 @@ class TauriAdapters {
         has: () => this.hasAllFilesAccess(),
         request: () => this.requestAllFilesAccess(),
         register: (path: string) => this.registerNativeFolderDirect(path),
+        suggestions: ANDROID_PRIMARY_STORAGE_SUGGESTIONS,
       } : undefined,
       forgetNativeFolder: (nativeRootId: string) => this.forgetNativeFolder(nativeRootId),
       folderCredentials: this.folderCredentials(),
@@ -1228,6 +1229,15 @@ class TauriAdapters {
 
 /** Content roots chosen by the user carry this prefix; private replica ids never do. */
 const NATIVE_ROOT_PREFIX = "native:";
+
+// Direct-path suggestions for primary shared storage. The input stays editable
+// for secondary volumes, work profiles and other absolute paths.
+const ANDROID_PRIMARY_STORAGE_SUGGESTIONS = [
+  { label: "Downloads", path: "/storage/emulated/0/Download" },
+  { label: "Documents", path: "/storage/emulated/0/Documents" },
+  { label: "Camera", path: "/storage/emulated/0/DCIM/Camera" },
+  { label: "Pictures", path: "/storage/emulated/0/Pictures" },
+] as const;
 
 const isNativeRootId = (storageId: string): boolean =>
   storageId.startsWith(NATIVE_ROOT_PREFIX);

@@ -194,7 +194,14 @@ async function runSettingsUiTest(browser) {
     "a direct path is only offered after all-files access");
   await click("[data-testid='conversion-direct-grant']");
   await waitFor("[data-testid='conversion-direct-path']");
-  await browser.$("[data-testid='conversion-direct-path']").setValue("/storage/emulated/0/Download");
+  const directSuggestions = await browser.execute(() =>
+    [...document.querySelectorAll("[data-testid='conversion-direct-path-suggestions'] option")]
+      .map(option => ({ label: option.textContent, path: option.value })));
+  assert.deepEqual(directSuggestions, [
+    { label: "Synthetic downloads", path: "/storage/emulated/0/Download" },
+    { label: "Synthetic documents", path: "/storage/emulated/0/Documents" },
+  ]);
+  await browser.$("[data-testid='conversion-direct-path']").setValue(directSuggestions[0].path);
   await browser.execute(() => { delete document.body.dataset.forgotRoot; });
   await click("[data-testid='conversion-direct-preview']");
   await waitFor("[data-testid='folder-conversion-preview']");

@@ -227,6 +227,11 @@ publication was performed.
   Teardown is deferred until the last document is released. The KeePass source shows the
   delayed revocation above is a grant issue, so this is separate hardening rather than the
   confirmed cause.
+- **Folder settings from the directory toolbar.** The folder settings action was only available on a folder
+  row in the root list. It is now also the right-most action of the directory toolbar (after upload, open local,
+  filter and the right-aligned list/grid group), so it stays reachable while browsing subfolders and opens the
+  settings of the folder being browsed. Covered by the settings UI suite (toolbar placement, same line as
+  filter, right edge, browsed folder id and path, presence at the folder root); device acceptance is pending.
 - **Direct-path conversion for picker-refused folders.** Android 11+ refuses to grant a tree for the
   `Download` root, storage roots and `Android/data`/`Android/obb`, so "Use an existing local folder" could not
   reach a Downloads directory. Folder settings now offer an opt-in direct absolute path (all-files access,

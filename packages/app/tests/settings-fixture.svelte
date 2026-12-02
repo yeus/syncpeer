@@ -39,6 +39,7 @@
   let generationLoggerBroken = $state(false);
   let biometricStatusChecks = $state(0);
   let conversionRefusal = $state(false);
+  let peerConnected = $state(true);
   let allFilesAccess = $state(false);
   let caseWarning = $state(false);
   let calls = $state<Record<string, unknown>[]>([]);
@@ -77,7 +78,11 @@
           remoteOnlyFiles: 1, remoteOnlyDirectories: 0, downloads: 1, resurrects: 0,
           conflictCopies: 1, preparedConflictCopies: 0, unavailableRemote: 0,
           directoriesToCreate: 0, requiredBytes: 17 },
-        refusals: conversionRefusal ? ["Synthetic conversion refusal"] : [] } as T;
+        refusals: conversionRefusal ? ["Synthetic conversion refusal"] : [],
+        // The runtime falls back to the last saved list; this fixture has none.
+        peerComparison: request.peerListing ? { sourceDeviceId: "synthetic-owned-peer",
+          loadedAtMs: (request.peerListing as { loadedAtMs: number }).loadedAtMs, peerFiles: 4,
+          identicalFiles: 3, differentFiles: 1, peerOnlyFiles: 0, localOnlyFiles: 2, uncomparableFiles: 0 } : null } as T;
       case "startFolderConversion": break;
       case "folderMigrationStatus": return null as T;
       case "saveProfileSettings": profile = request.settings as typeof profile; break;
@@ -99,6 +104,7 @@
   app.connection.deviceName = ""; app.ui.deviceNameConfirmed = false;
 }}>Reset device name fixture</button>
 <button data-testid="conversion-refusal-fixture" onclick={() => { conversionRefusal = true; }}>Refuse conversion fixture</button>
+<button data-testid="peer-offline-fixture" onclick={() => { peerConnected = false; }}>Peer offline fixture</button>
 <button data-testid="case-warning-fixture" onclick={() => { caseWarning = true; }}>Case collision warning fixture</button>
 <output data-testid={diagnosticsCopied ? "synthetic-diagnostics-copied" : "synthetic-diagnostics-idle"} hidden></output>
 <output data-testid="calls" hidden>{JSON.stringify(calls)}</output>
@@ -152,6 +158,8 @@
     onClearPassword={async id => { password = ""; folderLocked = true; record({ operation: "clearFolderPassword", folderId: id }); }}
     onImport={async () => {}} onMigrate={async (id, target) => { record({ operation: "migrate", folderId: id, target }); }}
     nativeFolderMode="picker" chooseNativeFolder={async () => "synthetic-native-root"}
+    listPeerFiles={async () => peerConnected ? { sourceDeviceId: "synthetic-owned-peer", loadedAtMs: 1700000000000,
+      files: [{ path: "a.jpg", size: 5, blockSize: 131072, fingerprint: "blocks:synthetic" }] } : null}
     directFolderAccess={{
       has: async () => { record({ operation: "hasAllFilesAccess" }); return allFilesAccess; },
       request: async () => { record({ operation: "requestAllFilesAccess" }); allFilesAccess = true; return true; },

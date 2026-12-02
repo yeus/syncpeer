@@ -996,11 +996,22 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       val intent = Intent(
         android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
         Uri.parse("package:" + activity.packageName),
-      ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      activity.startActivity(intent)
-      invoke.resolveObject(true)
+      )
+      // Resolve only when the user leaves the settings screen, so the caller
+      // reads the grant they just made instead of the state before it.
+      startActivityForResult(invoke, intent, "onAllFilesAccessResult")
     } catch (error: Exception) {
       invoke.reject(error.message ?: "Could not open all-files access settings.")
+    }
+  }
+
+  @ActivityCallback
+  fun onAllFilesAccessResult(invoke: Invoke, result: ActivityResult) {
+    // The settings screen reports no decision in its result code; read the grant.
+    try {
+      invoke.resolveObject(SafNativeRoots.hasAllFilesAccess(activity))
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not read all-files access.")
     }
   }
 

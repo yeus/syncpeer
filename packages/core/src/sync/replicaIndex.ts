@@ -106,12 +106,16 @@ export const hashReplicaEntry = async (
   source: Pick<ReplicaSource, "readRange">,
   hash: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>,
   signal?: AbortSignal,
+  blockSize = 131072,
 ) => {
+  if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || blockSize > BEP_MAX_BLOCK_SIZE) {
+    throw new Error("Invalid replica block size.");
+  }
   const blocks: BepBlockInfo[] = [];
   if (entry.type === "directory") return blocks;
-  for (let offset = 0; offset < entry.size; offset += 131072) {
+  for (let offset = 0; offset < entry.size; offset += blockSize) {
     signal?.throwIfAborted();
-    const size = Math.min(131072, entry.size - offset);
+    const size = Math.min(blockSize, entry.size - offset);
     const bytes = await source.readRange(entry.path, offset, size);
     if (bytes.length !== size) throw new Error("Local replica changed during hashing.");
     const digest = await hash(bytes);

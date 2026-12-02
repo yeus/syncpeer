@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { BepFileInfo } from "@syncpeer/core/filesystem";
+import type { FileEntry } from "@syncpeer/core/browser";
 import {
   classifyFolderConversion,
+  peerListingFromEntries,
   planFolderConversion,
   replicaConflictName,
+  type PeerListing,
 } from "@syncpeer/core/filesystem";
+import { fingerprintForBlocks } from "../packages/core/dist/transfer/blockReuse.js";
 
 const bytesOf = (size: number, seed: number) =>
   Uint8Array.from({ length: size }, (_, index) => (index * 31 + seed) % 251);
@@ -94,6 +98,7 @@ const plan = (target: ReturnType<typeof memoryTarget>, remoteFiles: BepFileInfo[
   availableBytes?: number | null;
   signal?: AbortSignal;
   maxEntries?: number;
+  peerListing?: PeerListing;
 } = {}) => planFolderConversion({
   folderId: "camera",
   from: { storageBackend: "virtual" },
@@ -104,7 +109,18 @@ const plan = (target: ReturnType<typeof memoryTarget>, remoteFiles: BepFileInfo[
   availableBytes: extra.availableBytes ?? 10_000_000,
   signal: extra.signal,
   maxEntries: extra.maxEntries,
+  peerListing: extra.peerListing,
 });
+
+/** A peer listing entry exactly as RemoteFs.listFiles reports it. */
+const peerEntry = (path: string, bytes: Uint8Array, blockSize = 131072): FileEntry => {
+  const blocks = Array.from({ length: Math.ceil(bytes.length / blockSize) }, (_, index) => {
+    const offset = index * blockSize, size = Math.min(blockSize, bytes.length - offset);
+    return { offset, size, hash: sha256(bytes.slice(offset, offset + size)) };
+  });
+  return { name: path.split("/").at(-1)!, path, type: "file", size: bytes.length, modifiedMs: 1000, blocks,
+    fingerprint: blocks.length ? fingerprintForBlocks(blocks, bytes.length) : `empty:${bytes.length}` };
+};
 
 test("empty local target plans every remote file and directory as a copy", async () => {
   const a = bytesOf(5, 1), b = bytesOf(200_000, 2);
@@ -133,6 +149,46 @@ test("identical files are reported and not copied", async () => {
   assert.equal(result.counts.remoteOnlyFiles, 0);
   assert.deepEqual(result.files, []);
   assert.deepEqual(target.reads, ["photos/a.txt"]);
+});
+
+test("identical files are recognized when the peer used Syncthing's larger block size", async () => {
+  // Syncthing grows the block size with the file size (256 KiB from about 250 MiB);
+  // a small file with that layout exercises the same comparison cheaply.
+  const bytes = bytesOf(400 * 1024, 5), blockSize = 256 * 1024;
+  const remote: BepFileInfo = { ...remoteFile("videos/long.mp4", bytes), blocks: [0, blockSize].map(offset => {
+    const size = Math.min(blockSize, bytes.length - offset);
+    return { offset, size, hash: sha256(bytes.slice(offset, offset + size)) };
+  }) };
+  const target = memoryTarget({ files: { "videos/long.mp4": bytes }, directories: ["videos"] });
+  const result = await plan(target, [remoteDirectory("videos"), remote]);
+
+  assert.deepEqual(result.refusals, []);
+  assert.equal(result.counts.identicalFiles, 1);
+  assert.equal(result.counts.conflicts, 0);
+  assert.deepEqual(result.files, []);
+});
+
+test("a peer file list is compared without downloads and without changing the plan", async () => {
+  const same = bytesOf(5, 1), big = bytesOf(400 * 1024, 6), empty = new Uint8Array();
+  const target = memoryTarget({ files: { "a.txt": same, "videos/big.bin": big, "empty.txt": empty,
+    "changed.txt": bytesOf(7, 2), "here-only.txt": bytesOf(3, 4), "unknown.txt": bytesOf(4, 5) },
+  directories: ["videos"] });
+  const listing = peerListingFromEntries("synthetic-peer", 1700000000000, [
+    peerEntry("a.txt", same), peerEntry("videos/big.bin", big, 256 * 1024), peerEntry("empty.txt", empty),
+    peerEntry("changed.txt", bytesOf(7, 3)), peerEntry("phone-only.txt", bytesOf(9, 9)),
+    { ...peerEntry("unknown.txt", bytesOf(4, 5)), blocks: undefined, fingerprint: "metadata:4:1000" },
+    { ...peerEntry("gone.txt", same), deleted: true },
+    { ...peerEntry("unavailable.txt", same), invalid: true },
+  ]);
+
+  const compared = await plan(target, [], { peerListing: listing });
+  const plain = await plan(target, []);
+  assert.equal(compared.planHash, plain.planHash, "the peer list is informational and never changes the plan");
+  assert.equal(plain.peerComparison, undefined);
+  assert.deepEqual(compared.peerComparison, { sourceDeviceId: "synthetic-peer", loadedAtMs: 1700000000000,
+    peerFiles: 6, identicalFiles: 3, differentFiles: 1, peerOnlyFiles: 1, localOnlyFiles: 1,
+    uncomparableFiles: 1 });
+  assert.ok(!target.reads.includes("unknown.txt"), "a metadata-only peer entry is not hashed");
 });
 
 test("same path with different bytes becomes a conflict copy and keeps the local original", async () => {

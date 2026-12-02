@@ -5,7 +5,8 @@ import type { BepFileInfo } from "@syncpeer/core/filesystem";
 import { deriveUntrustedFolderCrypto, planFolderMigration, runFolderMigration, type MigrationRecord } from "@syncpeer/core/filesystem";
 import { saveMigrationRecord } from "../packages/core/dist/sync/documentPrivateRecords.js";
 import { randomBytes } from "node:crypto";
-import { createDocumentFilesystem } from "@syncpeer/core/filesystem";
+import { createDocumentFilesystem, peerListingFromEntries } from "@syncpeer/core/filesystem";
+import { fingerprintForBlocks } from "../packages/core/dist/transfer/blockReuse.js";
 import { encodeDocumentId } from "@syncpeer/core/filesystem";
 import { memoryDocumentStorage } from "./lan-test/replica-storage.ts";
 
@@ -498,6 +499,44 @@ test("a changed target invalidates the confirmed conversion plan", async () => {
       /changed since the preview|preview again/i);
     assert.equal((await documents.status()).folders.find(value => value.id === "camera")!.storageBackend,
       undefined, "a stale confirmation never switches the binding");
+  } finally { await documents.close(); }
+});
+
+test("the conversion preview compares a peer list and falls back to the last saved one", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-peer-listing-fixture", deviceCounterId: "29", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register({ id: "camera", label: "Camera", password: "synthetic-camera-password" });
+    const target = await openStorage("camera-native");
+    await target.initializeReplica({ adoptExisting: true });
+    const bytes = new TextEncoder().encode("already on the phone");
+    const sink = await target.createSink("photo.jpg", bytes.length);
+    await sink.write(0, bytes);
+    await sink.commit();
+
+    const none = await documents.folderConversionPreview("camera", "camera-native");
+    assert.equal(none.peerComparison, null, "no peer list has been seen for this folder yet");
+
+    const blocks = [{ offset: 0, size: bytes.length, hash: sha256(bytes) }];
+    const listing = peerListingFromEntries("synthetic-phone", 1700000000000, [{ name: "photo.jpg",
+      path: "photo.jpg", type: "file", size: bytes.length, modifiedMs: 1000, blocks,
+      fingerprint: fingerprintForBlocks(blocks, bytes.length) }]);
+    const live = await documents.folderConversionPreview("camera", "camera-native", listing);
+    assert.equal(live.peerComparison?.identicalFiles, 1);
+    assert.equal(live.planHash, none.planHash);
+
+    const saved = await documents.folderConversionPreview("camera", "camera-native");
+    assert.deepEqual(saved.peerComparison, live.peerComparison, "the last peer list is reused while offline");
+    await assert.rejects(documents.folderConversionPreview("camera", "camera-native",
+      { ...listing, files: [{ ...listing.files[0], path: "../escape" }] }), /Invalid|path/i);
   } finally { await documents.close(); }
 });
 

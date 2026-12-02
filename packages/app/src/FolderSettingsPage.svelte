@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { defaultFolderSettings, type PersonalSpaceSettings, type SyncpeerProfileSettings } from "@syncpeer/core/browser";
-  import type { ConversionCounts, createDocumentFilesystem } from "@syncpeer/core/filesystem";
+  import type { ConversionCounts, createDocumentFilesystem, PeerComparison, PeerListing } from "@syncpeer/core/filesystem";
   import { safeNativeFailureText } from "./app/storageErrors.ts";
   import { formatSyncthingDeviceId } from "./app/devicePolicies.ts";
   import PasswordInput from "./components/PasswordInput.svelte";
@@ -9,7 +9,7 @@
     managedStorage, onBack, onOpenGeneralSettings, onUpdatePassword, onSavePassword, onClearPassword,
     onImport, peerId, onMigrate, onRelease, onSettingsSaved, command,
     nativeFolderMode, chooseNativeFolder, forgetNativeFolder, onMigrateBackend,
-    directFolderAccess }: {
+    directFolderAccess, listPeerFiles }: {
     folderId: string;
     folderLabel: string;
     locked?: boolean;
@@ -35,6 +35,8 @@
       request: () => Promise<boolean>;
       register: (path: string) => Promise<string>;
     };
+    /** The connected peer's file list for this folder, or null without a connection. */
+    listPeerFiles?: (folderId: string) => Promise<PeerListing | null>;
     onMigrateBackend: (folderId: string, target:
       { storageBackend: "virtual" } | { storageBackend: "native"; nativeRootId: string }) => Promise<void>;
     onRelease: (folderId: string, mode: "safe" | "dangerous", confirmedText: string) => Promise<void>;
@@ -61,7 +63,7 @@
     to: { storageBackend: string; nativeRootId?: string } } | null>(null);
   let migrationNotice = $state("");
   let conversion = $state<{ nativeRootId: string; planHash: string; counts: ConversionCounts;
-    refusals: string[] } | null>(null);
+    refusals: string[]; peerComparison: PeerComparison | null } | null>(null);
   let importPassword = $state(""), importApproved = $state(false);
   let directMode = $state(false), directPath = $state(""), allFilesAccess = $state<boolean | null>(null);
   let folder = $derived(status?.folders.find(value => value.id === folderId));
@@ -201,14 +203,19 @@
   async function grantAllFilesAccess() {
     if (!directFolderAccess) return;
     try {
-      // Android settings cannot report the result back to this page, so a second
-      // tap re-reads the current grant instead of opening settings again.
-      if (await directFolderAccess.has()) { allFilesAccess = true; return; }
-      await directFolderAccess.request();
-      await checkAllFilesAccess();
+      // The request resolves after the user leaves the settings screen.
+      allFilesAccess = await directFolderAccess.request();
     } catch (failure) {
       error = failure instanceof Error ? failure.message : "All-files access was not granted.";
     }
+  }
+
+  async function conversionPreview(folderId: string, nativeRootId: string) {
+    // A live peer list is sent when connected; otherwise the runtime uses the last saved one.
+    const peerListing = await listPeerFiles?.(folderId).catch(() => null) ?? null;
+    return command<{ planHash: string; counts: ConversionCounts; refusals: string[];
+      peerComparison: PeerComparison | null }>({ operation: "folderConversionPreview", id: folderId, nativeRootId,
+      ...(peerListing ? { peerListing } : {}) });
   }
 
   async function previewConversion(folderId: string, directDirectory?: string) {
@@ -224,10 +231,7 @@
         ? await directFolderAccess?.register(directDirectory)
         : await chooseNativeFolder?.();
       if (!nativeRootId) throw new Error("No directory was selected.");
-      const preview = await command<{ planHash: string; counts: ConversionCounts; refusals: string[] }>({
-        operation: "folderConversionPreview", id: folderId, nativeRootId,
-      });
-      conversion = { nativeRootId, ...preview };
+      conversion = { nativeRootId, ...await conversionPreview(folderId, nativeRootId) };
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
       if (nativeRootId) await forgetNativeFolder?.(nativeRootId).catch(() => undefined);
@@ -238,10 +242,7 @@
     if (!conversion) return;
     busy = true; error = "";
     try {
-      const preview = await command<{ planHash: string; counts: ConversionCounts; refusals: string[] }>({
-        operation: "folderConversionPreview", id: folderId, nativeRootId: conversion.nativeRootId,
-      });
-      conversion = { ...conversion, ...preview };
+      conversion = { ...conversion, ...await conversionPreview(folderId, conversion.nativeRootId) };
     } catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
     finally { busy = false; }
   }
@@ -538,7 +539,7 @@
                     onclick={() => void previewConversion(folder.id, directPath.trim())}>Preview this directory</button>
                 {:else if allFilesAccess === false}
                   <p>Syncpeer needs all-files access for a direct path. Allow it in the system settings, then
-                    tap this button again.</p>
+                    return to Syncpeer.</p>
                   <button type="button" disabled={busy} data-testid="conversion-direct-grant"
                     onclick={() => void grantAllFilesAccess()}>Grant all-files access</button>
                 {:else}
@@ -551,8 +552,26 @@
                 <h3>Merge preview</h3>
                 <p>Your existing local files keep their names. A remote file with different content at the same
                   path is preserved as a <code>.sync-conflict-*</code> copy.</p>
+                {#if conversion.peerComparison}
+                  <p>Compared with the peer's file list from
+                    {new Date(conversion.peerComparison.loadedAtMs).toLocaleString()}
+                    ({conversion.peerComparison.peerFiles} file(s) on the peer):</p>
+                  <ul data-testid="folder-conversion-peer">
+                    <li>{conversion.peerComparison.identicalFiles} file(s) identical to the peer</li>
+                    <li>{conversion.peerComparison.differentFiles} file(s) with different content</li>
+                    <li>{conversion.peerComparison.peerOnlyFiles} peer file(s) not in this directory</li>
+                    <li>{conversion.peerComparison.localOnlyFiles} file(s) only in this directory</li>
+                    {#if conversion.peerComparison.uncomparableFiles > 0}
+                      <li>{conversion.peerComparison.uncomparableFiles} file(s) the peer listed without content hashes</li>
+                    {/if}
+                  </ul>
+                {:else}
+                  <p>No file list from the peer is available yet. Connect to the peer and preview again to
+                    compare this directory with it.</p>
+                {/if}
+                <p>What the switch does with the files Syncpeer has stored for this folder:</p>
                 <ul>
-                  <li>{conversion.counts.identicalFiles} file(s) already identical</li>
+                  <li>{conversion.counts.identicalFiles} file(s) already identical in Syncpeer's stored copy</li>
                   <li>{conversion.counts.conflicts} conflict(s)</li>
                   <li>{conversion.counts.uploads} local file(s) to upload/adopt</li>
                   <li>{conversion.counts.downloads} remote file(s) to copy into this folder</li>

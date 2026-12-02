@@ -146,11 +146,17 @@ async function runSettingsUiTest(browser) {
 
   await clickText("Use an existing local folder");
   await waitFor("[data-testid='folder-conversion-preview']");
-  assert.match(await text(), /1 file\(s\) already identical/);
+  assert.match(await text(), /1 file\(s\) already identical in Syncpeer's stored copy/);
   assert.match(await text(), /1 conflict\(s\)/);
   assert.match(await text(), /1 remote file\(s\) to copy into this folder/);
   const previewCall = (await calls()).findLast(call => call.operation === "folderConversionPreview");
   assert.equal(previewCall.nativeRootId, "synthetic-native-root");
+  // The connected peer's file list is passed along so the preview can recognize the folder.
+  assert.equal(previewCall.peerListing.sourceDeviceId, "synthetic-owned-peer");
+  const peerSummary = await browser.$("[data-testid='folder-conversion-peer']").getText();
+  assert.match(peerSummary, /3 file\(s\) identical to the peer/);
+  assert.match(peerSummary, /1 file\(s\) with different content/);
+  assert.match(peerSummary, /2 file\(s\) only in this directory/);
   assert.equal(await browser.$("[data-testid='folder-conversion-cancel']").isEnabled(), true);
   await click("[data-testid='folder-conversion-cancel']");
   await browser.waitUntil(async () => await browser.execute(() => document.body.dataset.forgotRoot) ===
@@ -168,6 +174,13 @@ async function runSettingsUiTest(browser) {
   await clickText("Use an existing local folder");
   await waitFor("[data-testid='folder-conversion-preview']");
   assert.match(await text(), /Synthetic conversion refusal/);
+  await click("[data-testid='folder-conversion-cancel']");
+  // Without a connection the preview sends no list and says that none is available.
+  await click("[data-testid='peer-offline-fixture']");
+  await clickText("Use an existing local folder");
+  await waitFor("[data-testid='folder-conversion-preview']");
+  assert.equal("peerListing" in (await calls()).findLast(call => call.operation === "folderConversionPreview"), false);
+  assert.match(await text(), /No file list from the peer is available yet/);
   assert.equal(await browser.$("[data-testid='folder-conversion-confirm']").isEnabled(), false);
   await click("[data-testid='folder-conversion-cancel']");
 

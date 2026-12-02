@@ -11,7 +11,7 @@ import { createDirectoryReplicaStorage } from "./directoryReplicaStorage.js";
 import { createEncryptedReplicaIndexStorage } from "./encryptedReplicaPersistence.js";
 import { createEncryptedMigrationDestination } from "./encryptedMigrationDestination.js";
 import { planFolderMigration, runFolderMigration, type FolderStorageBinding } from "./folderMigration.js";
-import { planFolderConversion } from "./folderConversion.js";
+import { assertPeerListing, planFolderConversion } from "./folderConversion.js";
 import { CaseCollisionError } from "./pathCaseCollisions.js";
 import { createFolderReplica } from "./replicaStorage.js";
 import { createReplicaController } from "./replicaControl.js";
@@ -33,8 +33,8 @@ import { classifyFavoritePath } from "../ui/favoriteSelection.js";
 import { defaultFolderSettings, type SyncpeerProfileSettings } from "./profileSettings.js";
 import { cacheQuotaBytes, planCacheEvictions } from "./profileSettings.js";
 import { planVersionRemovals } from "./folderSync.js";
-import { clearMigrationRecord, loadCacheAccess, loadDirectorySnapshot, loadMigrationRecord, loadStaleDownloads,
-  saveCacheAccess, saveDirectorySnapshot, saveMigrationRecord, saveStaleDownloads,
+import { clearMigrationRecord, loadCacheAccess, loadDirectorySnapshot, loadMigrationRecord, loadPeerListing,
+  loadStaleDownloads, saveCacheAccess, saveDirectorySnapshot, saveMigrationRecord, savePeerListing, saveStaleDownloads,
   type StoredDirectorySnapshot } from "./documentPrivateRecords.js";
 import { createPersonalSpaceSettingsJournal } from "./personalSpaceSettingsJournal.js";
 import { materializePersonalSpaceSettings } from "./personalSpaceSettings.js";
@@ -922,9 +922,17 @@ const assertNoPendingConversion = async (privateBytes: NativeFs, key: Uint8Array
   }
 };
 
-const folderConversionPreviewAction = async (runtime: DocumentRuntime, folderId: string, targetRootId: string) => {
+const folderConversionPreviewAction = async (runtime: DocumentRuntime, folderId: string, targetRootId: string,
+  liveListing?: unknown) => {
   const { replica, privateBytes, key } = await conversionFolderContext(runtime, folderId, targetRootId);
   await assertNoPendingConversion(privateBytes, key);
+  // A live peer list replaces the saved one; without a connection the last list is used.
+  const peerListing = liveListing === undefined ? await loadPeerListing(privateBytes, key)
+    : assertPeerListing(liveListing);
+  if (liveListing !== undefined && peerListing) {
+    await savePeerListing(privateBytes, { folderKey: key, randomBytes: runtime.options.randomBytes,
+      listing: peerListing });
+  }
   if (await replica.hasPendingPublication?.()) {
     throw new Error("Resolve the unfinished file publication before converting.");
   }
@@ -941,8 +949,10 @@ const folderConversionPreviewAction = async (runtime: DocumentRuntime, folderId:
       hash: sha256,
       availableBytes: await runtime.options.availableBytes?.() ?? null,
       caseSensitivity: target.caseSensitivity,
+      peerListing: peerListing ?? undefined,
     });
-    return { planHash: plan.planHash, counts: plan.counts, refusals: plan.refusals };
+    return { planHash: plan.planHash, counts: plan.counts, refusals: plan.refusals,
+      peerComparison: plan.peerComparison ?? null };
   } finally { await target.close(); }
 };
 
@@ -2618,8 +2628,8 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
   confirmNativeBulkLoss: (id: string) => runQueued(runtime, () => confirmNativeBulkLossAction(runtime, id)),
   migrateFolderBackend: (id: string, target: StorageTarget) =>
     runQueued(runtime, () => migrateFolderBackendAction(runtime, id, target)),
-  folderConversionPreview: (id: string, nativeRootId: string) =>
-    runQueued(runtime, () => folderConversionPreviewAction(runtime, id, nativeRootId), "publishedRead"),
+  folderConversionPreview: (id: string, nativeRootId: string, peerListing?: unknown) =>
+    runQueued(runtime, () => folderConversionPreviewAction(runtime, id, nativeRootId, peerListing), "publishedRead"),
   startFolderConversion: (id: string, nativeRootId: string, planHash: string) =>
     runQueued(runtime, () => startFolderConversionAction(runtime, id, nativeRootId, planHash)),
   cancelFolderConversion: (id: string) =>

@@ -381,8 +381,8 @@ const commandHandlers: Record<string, CommandHandler> = {
   attachDownloads: ({ documents, text }) => documents.attachDownloads(text("id")),
   nativeBulkLossPreview: ({ documents, text }) => documents.nativeBulkLossPreview(text("id")),
   folderMigrationStatus: ({ documents, text }) => documents.folderMigrationStatus(text("id")),
-  folderConversionPreview: ({ documents, text }) =>
-    documents.folderConversionPreview(text("id"), text("nativeRootId")),
+  folderConversionPreview: ({ documents, text, command }) =>
+    documents.folderConversionPreview(text("id"), text("nativeRootId"), command.peerListing ?? undefined),
   startFolderConversion: ({ documents, text, command }) => {
     if (command.confirm !== true) throw new Error("Confirm the conversion plan first.");
     return documents.startFolderConversion(text("id"), text("nativeRootId"), text("planHash"));

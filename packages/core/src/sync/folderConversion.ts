@@ -1,6 +1,9 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { BepBlockInfo, BepFileInfo } from "../core/protocol/bep.js";
+import { BEP_MAX_BLOCK_SIZE } from "../core/protocol/blockLimits.js";
+import type { FileEntry } from "../core/model/remoteFs.js";
+import { fingerprintForBlocks } from "../transfer/blockReuse.js";
 import type { FolderStorageBinding, MigrationFile, MigrationPlan, MigrationRecord } from "./folderMigration.js";
 import { hashReplicaEntry, type ReplicaEntry, type ReplicaSource } from "./replicaIndex.js";
 import { replicaConflictName, replicaContentSignature } from "./replicaMerge.js";
@@ -32,9 +35,90 @@ export interface ConversionPlan extends MigrationPlan {
   counts: ConversionCounts;
   /** Stable digest of the preview; execution refuses a changed plan. */
   planHash: string;
+  /** Informational comparison with a peer's file list; never part of the plan hash. */
+  peerComparison?: PeerComparison;
+}
+
+/** A compact copy of a peer's file list: enough to recognize local files without their bytes. */
+export interface PeerListing {
+  sourceDeviceId: string;
+  loadedAtMs: number;
+  files: { path: string; size: number; blockSize: number; fingerprint: string }[];
+}
+
+export interface PeerComparison {
+  sourceDeviceId: string;
+  loadedAtMs: number;
+  peerFiles: number;
+  identicalFiles: number;
+  differentFiles: number;
+  peerOnlyFiles: number;
+  localOnlyFiles: number;
+  /** Peer entries without block hashes, which cannot be compared. */
+  uncomparableFiles: number;
 }
 
 export const DEFAULT_MAX_CONVERSION_ENTRIES = 250_000;
+
+/** Syncthing's rule: the smallest block size from 128 KiB that keeps a file under 2000 blocks. */
+const syncthingBlockSize = (size: number): number => {
+  let blockSize = 131072;
+  while (blockSize < BEP_MAX_BLOCK_SIZE && size >= 2000 * blockSize) blockSize *= 2;
+  return blockSize;
+};
+
+/** Keep the live files of RemoteFs.listFiles in the compact form the preview compares and stores. */
+export const peerListingFromEntries = (sourceDeviceId: string, loadedAtMs: number,
+  entries: readonly FileEntry[]): PeerListing => ({
+  sourceDeviceId,
+  loadedAtMs,
+  files: entries.filter(entry => entry.type === "file" && !entry.deleted && !entry.invalid)
+    .map(entry => ({ path: entry.path, size: entry.size,
+      blockSize: entry.blocks?.[0]?.size ?? syncthingBlockSize(entry.size), fingerprint: entry.fingerprint ?? "" })),
+});
+
+/** Validate an untrusted or persisted peer listing and return a detached copy. */
+export const assertPeerListing = (value: unknown): PeerListing => {
+  const listing = value as Partial<PeerListing> | null;
+  if (!listing || typeof listing.sourceDeviceId !== "string" || !listing.sourceDeviceId ||
+    listing.sourceDeviceId.length > 1024 || !Number.isSafeInteger(listing.loadedAtMs) ||
+    listing.loadedAtMs! < 0 || !Array.isArray(listing.files) ||
+    listing.files.length > DEFAULT_MAX_CONVERSION_ENTRIES) throw new Error("Invalid peer file list.");
+  const paths = new Set<string>();
+  const files = listing.files.map(file => {
+    if (!file || typeof file.path !== "string" || typeof file.fingerprint !== "string" ||
+      file.fingerprint.length > 256 || !Number.isSafeInteger(file.size) || file.size < 0 ||
+      !Number.isSafeInteger(file.blockSize) || file.blockSize <= 0 || file.blockSize > BEP_MAX_BLOCK_SIZE ||
+      paths.has(file.path)) throw new Error("Invalid peer file list.");
+    assertReplicaPath(file.path);
+    paths.add(file.path);
+    return { path: file.path, size: file.size, blockSize: file.blockSize, fingerprint: file.fingerprint };
+  });
+  return { sourceDeviceId: listing.sourceDeviceId, loadedAtMs: listing.loadedAtMs!, files };
+};
+
+const comparePeerListing = async (listing: PeerListing, entries: Map<string, ReplicaEntry>,
+  blocksFor: (path: string, blockSize: number) => Promise<BepBlockInfo[]>): Promise<PeerComparison> => {
+  const counts = { peerFiles: listing.files.length, identicalFiles: 0, differentFiles: 0,
+    peerOnlyFiles: 0, localOnlyFiles: 0, uncomparableFiles: 0 };
+  const peerPaths = new Set(listing.files.map(file => file.path));
+  for (const file of [...listing.files].sort((left, right) => left.path.localeCompare(right.path))) {
+    const local = entries.get(file.path);
+    if (!local) counts.peerOnlyFiles += 1;
+    else if (!/^(blocks|empty):/.test(file.fingerprint)) counts.uncomparableFiles += 1;
+    else if (local.type !== "file" || local.size !== file.size) counts.differentFiles += 1;
+    else {
+      const blocks = await blocksFor(file.path, file.blockSize);
+      const fingerprint = blocks.length ? fingerprintForBlocks(blocks, file.size) : `empty:${file.size}`;
+      if (fingerprint === file.fingerprint) counts.identicalFiles += 1;
+      else counts.differentFiles += 1;
+    }
+  }
+  for (const [path, entry] of entries) {
+    if (entry.type === "file" && !peerPaths.has(path)) counts.localOnlyFiles += 1;
+  }
+  return { sourceDeviceId: listing.sourceDeviceId, loadedAtMs: listing.loadedAtMs, ...counts };
+};
 
 const isDirectory = (info: BepFileInfo): boolean => Number(info.type ?? 0) === 1;
 const isFile = (info: BepFileInfo): boolean => Number(info.type ?? 0) === 0;
@@ -43,6 +127,12 @@ const blocksOf = (info: BepFileInfo): BepBlockInfo[] =>
   (info.blocks ?? info.Blocks ?? []).map(block => ({
     offset: Number(block.offset), size: Number(block.size), hash: block.hash,
   }));
+
+/** The remote's first block size; an invalid layout simply fails the comparison later. */
+const comparisonBlockSize = (info: BepFileInfo): number => {
+  const size = Number(blocksOf(info)[0]?.size ?? 131072);
+  return Number.isSafeInteger(size) && size > 0 && size <= BEP_MAX_BLOCK_SIZE ? size : 131072;
+};
 
 const modifiedMsFor = (info: BepFileInfo): number =>
   Number(info.modified_s ?? 0) * 1000 + Math.floor(Number(info.modified_ns ?? 0) / 1_000_000);
@@ -384,6 +474,7 @@ export const planFolderConversion = async (args: {
   signal?: AbortSignal;
   maxEntries?: number;
   caseSensitivity?: CaseSensitivity;
+  peerListing?: PeerListing;
 }): Promise<ConversionPlan> => {
   const maxEntries = args.maxEntries ?? DEFAULT_MAX_CONVERSION_ENTRIES;
   if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
@@ -394,28 +485,40 @@ export const planFolderConversion = async (args: {
     throw new Error("Selected folder has too many entries for a conversion preview.");
   }
   const remoteMap = infoMap(args.remoteFiles, "remote");
-  const candidates = new Set<string>();
+  // Each candidate is hashed in the block size of the remote file it is
+  // compared with: Syncthing grows the block size for large files.
+  const candidates = new Map<string, number>();
   for (const [path, entry] of entries) {
     if (entry.type !== "file") continue;
     const remote = remoteMap.get(path);
     if (remote && !remote.deleted && isFile(remote) &&
-      Number(remote.size ?? 0) === entry.size) candidates.add(path);
+      Number(remote.size ?? 0) === entry.size) candidates.set(path, comparisonBlockSize(remote));
   }
   for (const remote of remoteMap.values()) {
     if (remote.deleted || remote.invalid || !isFile(remote)) continue;
     const local = entries.get(remote.name);
     if (local?.type !== "file") continue;
     const conflictPath = replicaConflictName(remote.name, remote);
-    if (entries.get(conflictPath)?.type === "file") candidates.add(conflictPath);
+    if (entries.get(conflictPath)?.type === "file") candidates.set(conflictPath, comparisonBlockSize(remote));
   }
 
+  // A file compared with both the folder index and the peer list is read once per block size.
+  const hashed = new Map<string, BepBlockInfo[]>();
+  const blocksFor = async (path: string, blockSize: number) => {
+    const key = `${blockSize}:${path}`;
+    if (!hashed.has(key)) {
+      args.signal?.throwIfAborted();
+      hashed.set(key, await hashReplicaEntry(entries.get(path)!, args.source, args.hash, args.signal, blockSize));
+      args.signal?.throwIfAborted();
+    }
+    return hashed.get(key)!;
+  };
   const blocks = new Map<string, BepBlockInfo[]>();
-  for (const path of [...candidates].sort()) {
-    args.signal?.throwIfAborted();
-    const entry = entries.get(path)!;
-    blocks.set(path, await hashReplicaEntry(entry, args.source, args.hash, args.signal));
-    args.signal?.throwIfAborted();
+  for (const [path, blockSize] of [...candidates].sort(([left], [right]) => left.localeCompare(right))) {
+    blocks.set(path, await blocksFor(path, blockSize));
   }
+  const peerComparison = args.peerListing
+    ? await comparePeerListing(args.peerListing, entries, blocksFor) : undefined;
 
   const localEntries: BepFileInfo[] = [...entries.values()].map(entry => ({
     name: entry.path,
@@ -440,7 +543,7 @@ export const planFolderConversion = async (args: {
   }
   const localRevisions = Object.fromEntries([...entries].map(([path, entry]) => [path, entry.revision]));
 
-  return classifyFolderConversion({
+  const plan = classifyFolderConversion({
     folderId: args.folderId,
     from: args.from,
     to: args.to,
@@ -452,4 +555,5 @@ export const planFolderConversion = async (args: {
     nowMs: args.nowMs,
     caseSensitivity: args.caseSensitivity,
   });
+  return peerComparison ? { ...plan, peerComparison } : plan;
 };

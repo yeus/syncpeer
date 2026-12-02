@@ -2,6 +2,7 @@ import { readEncryptedRecord, writeEncryptedRecord } from "./encryptedRecord.js"
 import type { ReplicaByteStorage } from "./encryptedReplicaStorage.js";
 import type { FileEntry } from "../core/model/remoteFs.js";
 import { assertReplicaPath } from "./replicaPaths.js";
+import { assertPeerListing, type PeerListing } from "./folderConversion.js";
 
 const CATALOG_NAME = ".syncpeer-directory-catalog";
 const ACCESS_NAME = ".syncpeer-cache-access";
@@ -113,6 +114,20 @@ export const clearMigrationRecord = async (bytes: ReplicaByteStorage) => {
   await bytes.remove(MIGRATION_NAME, false);
   await bytes.flushChanges([MIGRATION_NAME]);
 };
+
+const PEER_LISTING_NAME = ".syncpeer-peer-listing";
+
+/** The last peer file list seen for this folder, so a conversion preview can compare while offline. */
+export const loadPeerListing = async (bytes: ReplicaByteStorage, key: Uint8Array): Promise<PeerListing | null> => {
+  const value = await readJson<unknown>(bytes, key, PEER_LISTING_NAME, null);
+  return value === null ? null : assertPeerListing(value);
+};
+
+export const savePeerListing = async (bytes: ReplicaByteStorage, args: {
+  folderKey: Uint8Array;
+  randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>;
+  listing: PeerListing;
+}) => writeJson(bytes, args.folderKey, args.randomBytes, PEER_LISTING_NAME, assertPeerListing(args.listing));
 
 const catalog = async (bytes: ReplicaByteStorage, key: Uint8Array): Promise<DirectoryCatalog> => {
   const value = await readJson<DirectoryCatalog>(bytes, key, CATALOG_NAME, { format: 1, sources: {} });

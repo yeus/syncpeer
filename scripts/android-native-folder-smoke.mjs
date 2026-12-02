@@ -282,6 +282,20 @@ const run = async () => {
     adb("shell", "mkdir", "-p", DIRECT_PATH);
     const app = await appTargetOf();
     if (!app) throw new Error("The app page is unavailable for direct folder registration.");
+    // The request must stay open while the settings screen is shown and resolve
+    // with the actual grant once the user returns; a page that read the grant
+    // right after opening settings never noticed the later toggle.
+    await evaluate(app, "window.__allFilesRequest = 'pending'; " +
+      "window.__TAURI__.core.invoke('syncpeer_android_request_all_files_access')" +
+      ".then(value => { window.__allFilesRequest = value; }, () => { window.__allFilesRequest = 'rejected'; }); 0");
+    await sleep(3_000);
+    check("all-files request waits for the settings screen",
+      await evaluate(app, "window.__allFilesRequest") === "pending");
+    adb("shell", "appops", "set", PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow");
+    adb("shell", "input", "keyevent", "KEYCODE_BACK");
+    await sleep(3_000);
+    check("all-files request reports the grant on return",
+      await evaluate(app, "window.__allFilesRequest") === true);
     const granted = await evaluate(app, "window.__TAURI__.core.invoke('syncpeer_android_has_all_files_access')");
     if (!granted) {
       throw new Error("Direct folders need all-files access. Run "

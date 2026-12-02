@@ -75,7 +75,9 @@
     readLegacySensitiveState,
     readLegacyFolderPasswords,
     sensitiveAppState,
+    activeSourceDeviceId,
   } from "./app/state.ts";
+  import { peerListingFromEntries } from "@syncpeer/core/filesystem";
   import { createEncryptedUiStateStore } from "./app/encryptedUiState.ts";
   import { loadVerifiedFolderPasswords } from "./app/credentialLoading.ts";
   import { createPersistentSessionLogs } from "./app/sessionLogPersistence.ts";
@@ -484,6 +486,14 @@
 
   const consentedSessionFolders = (folders: ReturnType<typeof sessionStore.getState>["folders"]) =>
     consentedRemoteFolders(app, folders);
+
+  /** The connected peer's current file list for a folder; null when no peer session can list it. */
+  async function listPeerFiles(folderId: string) {
+    const remoteFs = app.session.isConnected ? app.session.remoteFs : null;
+    const sourceDeviceId = activeSourceDeviceId(app);
+    if (!remoteFs?.listFiles || !sourceDeviceId) return null;
+    return peerListingFromEntries(sourceDeviceId, Date.now(), await remoteFs.listFiles(folderId));
+  }
 
   async function migrateDocumentFolder(folderId: string, target: "encrypted" | "plaintext") {
     if (target === "encrypted") {
@@ -1438,7 +1448,7 @@
       onSettingsSaved={applyProfileSettings} onMigrate={migrateDocumentFolder}
       nativeFolderMode={nativeFolderMode} chooseNativeFolder={registerNativeFolder}
       {forgetNativeFolder}
-    {directFolderAccess}
+    {directFolderAccess} {listPeerFiles}
       onMigrateBackend={async (folderId, target) => {
         await documentCommand({ operation: "migrateFolderBackend", id: folderId, target });
       }} />

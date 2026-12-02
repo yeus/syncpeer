@@ -14,11 +14,22 @@
   import DeviceSettingsPanels from "../src/components/DeviceSettingsPanels.svelte";
   import type { SettingsSection } from "../src/app/settingsSections.ts";
   import FileSystemListItem from "../src/components/FileSystemListItem.svelte";
+  import FoldersTab from "../src/components/FoldersTab.svelte";
 
   let app = $state(createInitialState(null));
   let page = $state("main"), phase = $state("unlocked");
   let section = $state<SettingsSection>("personal-space"), fromOverview = $state(false);
+  let directoryPath = $state("");
   function openSettings(next: SettingsSection = "personal-space") { section = next; fromOverview = next === "overview"; page = "general"; }
+  function openDirectoryFixture(path: string) {
+    directoryPath = path;
+    app.session.isConnected = true;
+    app.session.currentFolderId = "photos";
+    app.session.currentPath = path;
+    app.session.directory = { ...app.session.directory, folderId: "photos", path,
+      status: "ready", entries: [], error: null };
+    page = "directory";
+  }
   function settingsBack() { if (section !== "overview" && fromOverview) section = "overview"; else page = "main"; }
   let personalSpaceEnabled = $state(false);
   let managedStorage = $state(true), selectedFolderId = $state("photos");
@@ -105,6 +116,8 @@
     onEditSavedDeviceName={() => {}} onSetSavedDeviceIntroducer={() => {}} onRemoveSavedDevice={() => {}}
     onOpenSettingsSection={openSettings} />
   <button data-testid="new-folder" onclick={() => { page = "new"; }}>New shared folder</button>
+  <button data-testid="directory-fixture" onclick={() => openDirectoryFixture("trip/2024")}>Directory fixture</button>
+  <button data-testid="directory-root-fixture" onclick={() => openDirectoryFixture("")}>Directory root fixture</button>
   <button data-testid="lock-folder-fixture" onclick={() => { folderLocked = true; }}>Lock folder fixture</button>
   <ul><FileSystemListItem item={{ kind: "root-folder", folderId: "photos", name: "Photos", readOnly: false,
     encrypted: true, lockLabel: folderLocked ? "locked" : "unlocked", passwordError: "", locked: folderLocked, isFavorite: false,
@@ -153,6 +166,30 @@
     }}
     onMigrateBackend={async (id, target) => { record({ operation: "migrateBackend", folderId: id, target }); }}
     onRelease={async () => {}} onSettingsSaved={() => {}} />
+{:else if page === "directory"}
+  <FoldersTab {app}
+    breadcrumbs={[
+      { key: "photos", label: "Photos", targetFolderId: "photos", targetPath: "" },
+      ...(directoryPath ? [{ key: `photos:${directoryPath}`, label: directoryPath.split("/").at(-1)!,
+        targetFolderId: "photos", targetPath: directoryPath }] : []),
+    ]}
+    rootFolders={[]} localCopyFolders={[]} favoriteKeys={new Set()} entries={[]}
+    directoryPage={0} directoryTotalPages={1} directoryPageSize={100}
+    directoryViewMode="list" directorySortMode="name" directoryNameFilter=""
+    formatBytes={value => `${value} B`} formatModified={() => "synthetic"}
+    onGoToRootView={() => {}} onGoToBreadcrumb={() => {}} onOpenFolderRoot={() => {}}
+    onOpenDirectory={() => {}} onSetDirectoryPage={() => {}} onSetDirectoryPageSize={() => {}}
+    onSetDirectorySortMode={() => {}} onSetDirectoryNameFilter={() => {}} onSetDirectoryViewMode={() => {}}
+    onOpenCachedDirectory={() => {}} onOpenCachedFile={() => {}} onOpenCachedFileDirectory={() => {}}
+    onOpenOrDownloadFile={() => {}} onOpenVersions={() => {}} onDownloadFile={() => {}}
+    onCancelDownload={() => {}} onCancelTransfers={() => {}} onToggleFavorite={() => {}}
+    isFolderLocked={() => false} folderLockLabel={() => "unlocked"} folderState={() => undefined}
+    downloadButtonLabel={() => "Download"} onHandleUploadClick={() => {}} onHandleUploadSelected={() => {}}
+    onOpenFolderSettings={id => {
+      record({ operation: "openFolderSettings", folderId: id, path: app.session.currentPath });
+      selectedFolderId = id;
+      page = "folder";
+    }} />
 {:else if page === "onboarding"}
   <PersonalSpaceOnboarding mode="create" enableInputDiagnostics suggestedName="synthetic-device" initialDeviceName=""
     {command} getDefaultDeviceId={async () => "synthetic-device"}

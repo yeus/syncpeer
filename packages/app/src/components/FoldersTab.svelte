@@ -17,6 +17,7 @@
   import FileSystemListItem from "./FileSystemListItem.svelte";
   import Panel from "./Panel.svelte";
   import Filter from "lucide-svelte/icons/filter";
+  import Settings from "lucide-svelte/icons/settings";
 
   interface Props {
     app: AppState;
@@ -352,6 +353,19 @@
             Grid
           </button>
         </div>
+        <!-- Folder settings stay reachable at any depth, not only from the root list. -->
+        <button
+          class="ghost compact-toggle"
+          data-testid={`folder-settings-${app.session.currentFolderId}`}
+          aria-label="Folder settings"
+          title="Folder settings"
+          onclick={() => {
+            const folderId = app.session.currentFolderId;
+            if (folderId) onOpenFolderSettings(folderId);
+          }}
+        >
+          <Settings size={18} />
+        </button>
       </div>
       {#if app.ui.uploadProgressActive}
         <div class="upload-progress-wrap">

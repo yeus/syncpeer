@@ -284,6 +284,39 @@ async function runSettingsUiTest(browser) {
   assert.equal((await calls()).at(-1).operation, "saveFolderPassword");
   console.log("Passed: browser-only folder passwords work without accessing native storage.");
 
+  // Folder settings must stay reachable while browsing a subfolder, right-aligned in
+  // the same toolbar row as upload/open local/filter rather than only on the root list.
+  await click("[data-testid='directory-fixture']");
+  await waitFor("[data-testid='folder-settings-photos']");
+  const toolbarPlacement = await browser.execute(() => {
+    const row = document.querySelector(".actions");
+    const settings = document.querySelector("[data-testid='folder-settings-photos']");
+    const filter = document.querySelector("[data-testid='folder-filter-toggle']");
+    if (!row || !settings || !filter) return null;
+    const rowBox = row.getBoundingClientRect();
+    const box = settings.getBoundingClientRect();
+    const filterBox = filter.getBoundingClientRect();
+    return {
+      inRow: row.contains(settings) && row.contains(filter),
+      sameLine: Math.abs(box.top - filterBox.top) < 4,
+      rightAligned: Math.abs(box.right - rowBox.right) < 4,
+    };
+  });
+  assert.deepEqual(toolbarPlacement, { inRow: true, sameLine: true, rightAligned: true },
+    "Folder settings belongs to the directory toolbar row, right-aligned");
+  await click("[data-testid='folder-settings-photos']");
+  await waitFor("[data-testid=folder-settings-page]");
+  assert.match(await browser.$("[data-testid=folder-settings-page] h1").getText(), /Folder settings: Photos/);
+  const toolbarSettingsCall = (await calls()).findLast(call => call.operation === "openFolderSettings");
+  assert.equal(toolbarSettingsCall.folderId, "photos");
+  assert.equal(toolbarSettingsCall.path, "trip/2024");
+  await back();
+  await click("[data-testid='directory-root-fixture']");
+  await waitFor("[data-testid='folder-settings-photos']");
+  assert.equal(await browser.execute(() => Boolean(document.querySelector(".actions [data-testid='folder-settings-photos']"))),
+    true, "The folder settings action stays available at the folder root as well");
+  console.log("Passed: folder settings stay reachable from the directory toolbar at any depth.");
+
   await browser.setWindowSize(390, 680);
   await click("[data-testid='onboarding-fixture']");
   await waitFor("[data-testid='personal-space-onboarding']");

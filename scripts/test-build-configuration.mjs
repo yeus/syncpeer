@@ -27,6 +27,24 @@ test("Nix AppImage FHS build includes the compiler and linker", () => {
   assert.match(flake, /stale_appdir="\$cargo_target_dir\/release\/bundle\/appimage\/Syncpeer\.AppDir"/, "A cached Cargo target must not retain failed AppImage staging permissions.");
 });
 
+test("Nix dev shell uses the Fenix Android toolchain instead of rustup", () => {
+  const flake = fs.readFileSync("flake.nix", "utf8");
+  assert.match(flake, /fenix = \{\s*url = "github:nix-community\/fenix";\s*inputs\.nixpkgs\.follows = "nixpkgs";\s*\};/);
+  assert.match(flake, /rustToolchain = with fenix\.packages\.\$\{system\}; combine \[/);
+  for (const target of [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "i686-linux-android",
+    "x86_64-linux-android",
+  ]) {
+    assert.ok(
+      flake.includes(`targets.${target}.stable.rust-std`),
+      `Fenix toolchain is missing the ${target} standard library.`,
+    );
+  }
+  assert.doesNotMatch(flake, /\brustup\b/, "The dev shell must not depend on a mutable rustup toolchain.");
+});
+
 test("Android 0.7.0 supports API 26, 29 and 36 only", () => {
   assert.equal(json("packages/tauri-shell/src-tauri/tauri.conf.json").bundle.android.minSdkVersion, 26,
     "Tauri must regenerate an API-26 Android project rather than reverting to its API-24 default.");

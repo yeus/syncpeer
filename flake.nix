@@ -4,9 +4,13 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    fenix = {
+      url = "github:nix-community/fenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, fenix }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
@@ -44,12 +48,23 @@
         androidSdk = androidComposition.androidsdk;
         androidSdkRoot = "${androidSdk}/libexec/android-sdk";
         jdk = pkgs.jdk17;
+        rustToolchain = with fenix.packages.${system}; combine [
+          stable.cargo
+          stable.clippy
+          stable.rust-src
+          stable.rustc
+          stable.rustfmt
+          targets.aarch64-linux-android.stable.rust-std
+          targets.armv7-linux-androideabi.stable.rust-std
+          targets.i686-linux-android.stable.rust-std
+          targets.x86_64-linux-android.stable.rust-std
+        ];
         appimageFhs = pkgs.buildFHSEnv {
           name = "syncpeer-appimage-fhs";
           extraOutputsToInstall = [ "dev" ];
           targetPkgs = pkgs: with pkgs; [
             nodejs
-            rustup
+            rustToolchain
             gcc
             binutils
             file
@@ -129,7 +144,6 @@
           appimage_plugin_extract="$cache_dir/linuxdeploy-plugin-appimage"
           gtk_stage_dir="$tmp_dir/gtk"
           gdk_stage_dir="$tmp_dir/gdk-pixbuf"
-          rustup_home="''${RUSTUP_HOME:-$HOME/.rustup}"
           cargo_home="''${CARGO_HOME:-$HOME/.cargo}"
           mkdir -p "$tmp_dir" "$tools_dir" "$home_dir"
           cleanup() {
@@ -387,7 +401,7 @@ EOF
           fi
           # Use only FHS tools and explicit shims: linuxdeploy scans PATH and
           # can abort on cyclic symlinks in an inherited host bin directory.
-          ${appimageFhs}/bin/syncpeer-appimage-fhs -lc "cd \"$repo_root\" && PATH=\"$shim_dir:/usr/bin:/bin\" HOME=\"$home_dir\" RUSTUP_HOME=\"$rustup_home\" CARGO_HOME=\"$cargo_home\" CARGO_TARGET_DIR=\"$cargo_target_dir\" TMPDIR=\"$tmp_dir\" XDG_CACHE_HOME=\"$cache_dir\" SYNCPEER_APPIMAGE_SCHEMAS_DIR=\"$schemas_dir\" SYNCPEER_APPIMAGE_GTK_STAGE_DIR=\"$gtk_stage_dir\" SYNCPEER_APPIMAGE_GDK_STAGE_DIR=\"$gdk_stage_dir\" XDG_DATA_DIRS=\"/usr/share:${pkgs.gsettings-desktop-schemas}/share:${pkgs.gtk3}/share:${pkgs.adwaita-icon-theme}/share\" WINIT_WAYLAND_CSD_THEME=light LIBDECOR_PLUGIN_DIR=\"${pkgs.libdecor}/lib/libdecor/plugins-1\" RUST_BACKTRACE=1 APPIMAGE_EXTRACT_AND_RUN=1 /bin/bash -c 'set -euo pipefail; echo \"[appimage-debug] id=\$(id -u):\$(id -g) user=\$(id -un) group=\$(id -gn)\"; echo \"[appimage-debug] run_id=$run_id\"; echo \"[appimage-debug] HOME=\$HOME\"; echo \"[appimage-debug] TMPDIR=\$TMPDIR\"; echo \"[appimage-debug] XDG_CACHE_HOME=\$XDG_CACHE_HOME\"; echo \"[appimage-debug] CARGO_TARGET_DIR=\$CARGO_TARGET_DIR\"; echo \"[appimage-debug] PATH=\$PATH\"; echo \"[appimage-debug] cargo=\$(command -v cargo || true)\"; echo \"[appimage-debug] rustc=\$(command -v rustc || true)\"; echo \"[appimage-debug] WINIT_WAYLAND_CSD_THEME=\$WINIT_WAYLAND_CSD_THEME\"; echo \"[appimage-debug] LIBDECOR_PLUGIN_DIR=\$LIBDECOR_PLUGIN_DIR\"; gdk_cache=\"/tmp/syncpeer-appimage-gdk-pixbuf-loaders.cache\"; ${pkgs.gdk-pixbuf}/bin/gdk-pixbuf-query-loaders ${pkgs.gdk-pixbuf}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so ${pkgs.librsvg}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so > \"\$gdk_cache\" 2>/dev/null || true; if [ -s \"\$gdk_cache\" ]; then export GDK_PIXBUF_MODULE_FILE=\"\$gdk_cache\"; fi; mkdir -p \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\"; ls -ld \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\" \"\$HOME\"; stat -c \"[appimage-debug] %A %a %u:%g %n\" \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\" \"\$HOME\"; npm run build:bundle:appimage:internal -w @syncpeer/tauri-shell -- --verbose'"
+          ${appimageFhs}/bin/syncpeer-appimage-fhs -lc "cd \"$repo_root\" && PATH=\"$shim_dir:/usr/bin:/bin\" HOME=\"$home_dir\" CARGO_HOME=\"$cargo_home\" CARGO_TARGET_DIR=\"$cargo_target_dir\" TMPDIR=\"$tmp_dir\" XDG_CACHE_HOME=\"$cache_dir\" SYNCPEER_APPIMAGE_SCHEMAS_DIR=\"$schemas_dir\" SYNCPEER_APPIMAGE_GTK_STAGE_DIR=\"$gtk_stage_dir\" SYNCPEER_APPIMAGE_GDK_STAGE_DIR=\"$gdk_stage_dir\" XDG_DATA_DIRS=\"/usr/share:${pkgs.gsettings-desktop-schemas}/share:${pkgs.gtk3}/share:${pkgs.adwaita-icon-theme}/share\" WINIT_WAYLAND_CSD_THEME=light LIBDECOR_PLUGIN_DIR=\"${pkgs.libdecor}/lib/libdecor/plugins-1\" RUST_BACKTRACE=1 APPIMAGE_EXTRACT_AND_RUN=1 /bin/bash -c 'set -euo pipefail; echo \"[appimage-debug] id=\$(id -u):\$(id -g) user=\$(id -un) group=\$(id -gn)\"; echo \"[appimage-debug] run_id=$run_id\"; echo \"[appimage-debug] HOME=\$HOME\"; echo \"[appimage-debug] TMPDIR=\$TMPDIR\"; echo \"[appimage-debug] XDG_CACHE_HOME=\$XDG_CACHE_HOME\"; echo \"[appimage-debug] CARGO_TARGET_DIR=\$CARGO_TARGET_DIR\"; echo \"[appimage-debug] PATH=\$PATH\"; echo \"[appimage-debug] cargo=\$(command -v cargo || true)\"; echo \"[appimage-debug] rustc=\$(command -v rustc || true)\"; echo \"[appimage-debug] WINIT_WAYLAND_CSD_THEME=\$WINIT_WAYLAND_CSD_THEME\"; echo \"[appimage-debug] LIBDECOR_PLUGIN_DIR=\$LIBDECOR_PLUGIN_DIR\"; gdk_cache=\"/tmp/syncpeer-appimage-gdk-pixbuf-loaders.cache\"; ${pkgs.gdk-pixbuf}/bin/gdk-pixbuf-query-loaders ${pkgs.gdk-pixbuf}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so ${pkgs.librsvg}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so > \"\$gdk_cache\" 2>/dev/null || true; if [ -s \"\$gdk_cache\" ]; then export GDK_PIXBUF_MODULE_FILE=\"\$gdk_cache\"; fi; mkdir -p \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\"; ls -ld \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\" \"\$HOME\"; stat -c \"[appimage-debug] %A %a %u:%g %n\" \"\$CARGO_TARGET_DIR\" \"\$TMPDIR\" \"\$XDG_CACHE_HOME\" \"\$HOME\"; npm run build:bundle:appimage:internal -w @syncpeer/tauri-shell -- --verbose'"
           artifact="$(find "$cargo_target_dir/release/bundle/appimage" -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
           test -n "$artifact"
           output_dir="$repo_root/packages/tauri-shell/src-tauri/target/release/bundle/appimage"
@@ -412,7 +426,7 @@ EOF
           packages = with pkgs; [
             nodejs
 
-            rustup
+            rustToolchain
             gh
 
             pkg-config
@@ -477,6 +491,7 @@ EOF
             dbus
           ]);
           shellHook = ''
+            export PATH="${rustToolchain}/bin:$PATH"
             export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
             export ANDROID_USER_HOME="''${ANDROID_USER_HOME:-''${XDG_STATE_HOME:-$HOME/.local/state}/syncpeer/android}"
             export ANDROID_AVD_HOME="''${ANDROID_AVD_HOME:-$ANDROID_USER_HOME/avd}"
@@ -508,16 +523,7 @@ EOF
             echo "JAVA_HOME=$JAVA_HOME"
             echo "ANDROID_HOME=$ANDROID_HOME"
             echo "NDK_HOME=$NDK_HOME"
-
-            if ! rustup show active-toolchain >/dev/null 2>&1; then
-              echo
-              echo "Initializing rustup stable toolchain..."
-              rustup default stable
-            fi
-
-            echo
-            echo "To enable Android Rust targets once, run:"
-            echo "  rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android"
+            echo "RUSTC=$(rustc --version)"
           '';
         };
 

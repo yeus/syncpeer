@@ -44,7 +44,7 @@ async function runSettingsUiTest(browser) {
       await click(selector);
       if (await browser.$(selector).isExisting()) await click(selector);
     } else await click("[data-testid$='settings-page'] > button, [data-testid='new-folder-page'] > button");
-    await waitFor("[data-testid='folder-settings-photos']");
+    await waitFor("[data-testid='folder-root-photos']");
   };
   const openSettings = async section => {
     await click("[data-testid='connection-settings-toggle']");
@@ -110,6 +110,9 @@ async function runSettingsUiTest(browser) {
   await browser.waitUntil(async () => (await calls()).some(call => call.operation === "saveProfileSettings"));
   const folderSave = (await calls()).findLast(call => call.operation === "saveProfileSettings");
   assert.deepEqual(folderSave.settings.folders.photos.ignorePatterns, ["photos-updated"]);
+  await click("[data-testid='folder-sync-mode'] label:first-of-type input");
+  await browser.waitUntil(async () => (await calls()).findLast(call => call.operation === "saveProfileSettings")
+    ?.settings.folders.photos.sync === "whole-folder", { timeoutMsg: "Whole-folder sync was not saved." });
   assert.deepEqual(folderSave.settings.folders.documents.ignorePatterns, ["documents-only"]);
   await browser.execute(() => {
     const input = [...document.querySelectorAll("label")]
@@ -130,7 +133,7 @@ async function runSettingsUiTest(browser) {
   await click("[data-testid='unlock-folder-photos']");
   assert.equal((await calls()).findLast(call => call.operation === "saveFolderPassword").folderId, "photos");
   await back();
-  await click("[data-testid='folder-settings-photos']");
+  await click("[data-testid='folder-root-photos']");
   await waitFor("[data-testid='folder-password-toggle']");
   assert.equal(await browser.$("[data-testid='folder-password-photos']").isExisting(), false);
   await click("[data-testid='folder-password-toggle']");
@@ -291,7 +294,7 @@ async function runSettingsUiTest(browser) {
   console.log("Passed: global settings categories, background policies and scoped folder settings.");
 
   await click("[data-testid='lock-fixture']");
-  await click("[data-testid='folder-settings-photos']");
+  await click("[data-testid='folder-root-photos']");
   await browser.$("button=Open general settings").waitForExist();
   assert.doesNotMatch(await text(), /Ignored patterns|Whole-folder retention/);
   await clickText("Open general settings");
@@ -305,7 +308,7 @@ async function runSettingsUiTest(browser) {
   await browser.$("input").waitForExist();
   await browser.$("input").setValue("Synthetic new folder");
   await clickText("Create folder");
-  await waitFor("[data-testid='folder-settings-photos']");
+  await waitFor("[data-testid='folder-root-photos']");
   assert.equal((await calls()).findLast(call => call.operation === "createFolder").label, "Synthetic new folder");
   console.log("Passed: locked folder settings lead to space unlock; creation returns to the folder browser.");
 
@@ -322,13 +325,26 @@ async function runSettingsUiTest(browser) {
   await click("[data-testid='browser-fixture']");
   await click("[data-testid=lock-folder-fixture]");
   const priorCalls = (await calls()).length;
-  await click("[data-testid='folder-settings-photos']");
+  await click("[data-testid='folder-root-photos']");
   await waitFor("[data-testid='folder-password-photos']");
   assert.equal((await calls()).length, priorCalls);
   assert.doesNotMatch(await text(), /Whole-folder retention|Move to plaintext|Open general settings/);
   await click("[data-testid='unlock-folder-photos']");
   assert.equal((await calls()).at(-1).operation, "saveFolderPassword");
   console.log("Passed: browser-only folder passwords work without accessing native storage.");
+
+  // A folder stored in a real local directory is marked in the folder list.
+  const localFolderChips = () => browser.execute(() => [...document.querySelectorAll(".status-chip")]
+    .filter(chip => chip.textContent.trim() === "Local folder").length);
+  assert.equal(await localFolderChips(), 0);
+  await click("[data-testid='local-directory-fixture']");
+  assert.equal(await localFolderChips(), 1);
+  assert.equal(await browser.$("[data-testid='folder-settings-photos']").isExisting(), false,
+    "Root folder rows have no settings action; it lives in the folder toolbar");
+  const localSync = await browser.$("[data-testid='folder-sync-photos']");
+  assert.equal(await localSync.getAttribute("aria-pressed"), "true");
+  assert.equal(await localSync.isEnabled(), false, "A real local directory always mirrors the whole folder");
+  console.log("Passed: folders in a real local directory are marked in the folder list.");
 
   // Folder settings must stay reachable while browsing a subfolder, right-aligned in
   // the same toolbar row as upload/open local/filter rather than only on the root list.
@@ -363,6 +379,26 @@ async function runSettingsUiTest(browser) {
     true, "The folder settings action stays available at the folder root as well");
   console.log("Passed: folder settings stay reachable from the directory toolbar at any depth.");
 
+  await click("[data-testid='folder-list-fixture']");
+  await waitFor("[data-testid='folder-sync-music']");
+  assert.equal(await browser.$("[data-testid='folder-settings-music']").isExisting(), false);
+  assert.equal(await browser.$("[data-testid='view-mode-grid']").isExisting(), false,
+    "The root folder list offers list and compact views only");
+  const syncToggle = await browser.$("[data-testid='folder-sync-music']");
+  assert.equal(await syncToggle.getAttribute("aria-pressed"), "false");
+  await click("[data-testid='folder-sync-music']");
+  assert.equal(await syncToggle.getAttribute("aria-pressed"), "true");
+  assert.deepEqual((await calls()).findLast(call => call.operation === "toggleFolderSync"),
+    { operation: "toggleFolderSync", folderId: "music" });
+  const rowHeight = () => browser.execute(() =>
+    document.querySelector("[data-testid='folder-root-music']").closest(".list-item").getBoundingClientRect().height);
+  const listHeight = await rowHeight();
+  await click("[data-testid='view-mode-compact']");
+  assert.equal(await browser.$("[data-testid='view-mode-compact']").getAttribute("aria-pressed"), "true");
+  assert.ok(await rowHeight() < listHeight, "Compact rows are shorter than the default list rows");
+  await click("[data-testid='view-mode-list']");
+  console.log("Passed: root folders toggle whole-folder sync and switch to a compact list.");
+
   await browser.setWindowSize(390, 680);
   await click("[data-testid='onboarding-fixture']");
   await waitFor("[data-testid='personal-space-onboarding']");
@@ -389,7 +425,7 @@ async function runSettingsUiTest(browser) {
   await click("[data-testid='onboarding-skip']");
   await browser.$("[data-testid='personal-space-onboarding']")
     .waitForExist({ reverse: true });
-  await waitFor("[data-testid='folder-settings-photos']");
+  await waitFor("[data-testid='folder-root-photos']");
   await click("[data-testid='onboarding-fixture']");
   await waitFor("[data-testid='personal-space-onboarding']");
   await browser.waitUntil(async () =>

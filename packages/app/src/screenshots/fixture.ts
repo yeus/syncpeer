@@ -49,9 +49,7 @@ export const createScreenshotState = (screen: ScreenshotScreen): AppState => {
       stats: stats(64, 8, 340_000_000) },
   ];
   app.localFolders = [...app.session.folders];
-  app.favorites.items = [
-    { key: "folder:photos:", folderId: "photos", path: "", name: "Family photos", kind: "folder" },
-  ];
+  app.favorites.wholeFolderSyncIds = new Set(["photos"]);
   app.activeTab = screen === "devices" ? "devices" : "folders";
   app.ui.showStabilityNotice = false;
   app.ui.directoryViewMode = "list";

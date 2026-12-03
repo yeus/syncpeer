@@ -96,16 +96,21 @@ export async function openFolderSettings(peer: WebdriverIO.Browser, folder: stri
     const root = document.querySelector("[data-testid=folder-root-back]");
     if (root instanceof HTMLButtonElement) root.click();
   });
+  // Root rows open the folder (or its settings when locked); settings live in the folder toolbar.
   await peer.waitUntil(async () => peer.execute((selected: string) => {
     const rows = [...document.querySelectorAll("[data-testid^='folder-root-']")];
     const row = rows.find(element => element.getAttribute("data-testid") === `folder-root-${selected}`
       || element.querySelector(".item-title")?.textContent?.trim() === selected);
-    const settings = row?.closest("li")?.querySelector("button[aria-label='Folder settings']");
-    if (!(settings instanceof HTMLButtonElement)) return false;
-    settings.click();
+    if (!(row instanceof HTMLElement)) return false;
+    row.click();
     return true;
-  }, folder), { timeout: 30_000, timeoutMsg: "The selected folder's settings menu is unavailable." });
-  await peer.$("[data-testid='folder-settings-page']").waitForExist({ timeout: 30_000 });
+  }, folder), { timeout: 30_000, timeoutMsg: "The selected folder row is unavailable." });
+  await peer.waitUntil(async () => peer.execute(() => {
+    if (document.querySelector("[data-testid='folder-settings-page']")) return true;
+    const settings = document.querySelector(".actions button[aria-label='Folder settings']");
+    if (settings instanceof HTMLButtonElement) settings.click();
+    return false;
+  }), { timeout: 30_000, timeoutMsg: "The selected folder's settings page is unavailable." });
 }
 
 export const waitForText = async (

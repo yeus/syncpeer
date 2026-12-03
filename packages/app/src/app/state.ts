@@ -33,6 +33,7 @@ import {
   type SavedDeviceLike,
   type SessionState,
   type StoredConnectionSettingsLike,
+  type SyncpeerProfileSettings,
   type UiLogEntry,
 } from "@syncpeer/core/browser";
 import { normalizeThemePreferences, type ThemePreferences } from "./theme.ts";
@@ -85,7 +86,7 @@ export interface PersistedAppState {
   connection?: StoredConnectionSettingsLike;
   savedDevices?: SavedDeviceLike[];
   directoryPageSize?: number;
-  directoryViewMode?: "list" | "grid";
+  directoryViewMode?: "list" | "compact" | "grid";
   directorySortMode?: FileEntrySortMode;
   theme?: Partial<ThemePreferences>;
   expertView?: boolean;
@@ -120,8 +121,8 @@ const normalizeDirectoryPageSize = (value: unknown) => {
   );
 };
 
-const normalizeDirectoryViewMode = (value: unknown): "list" | "grid" =>
-  value === "grid" ? "grid" : "list";
+const normalizeDirectoryViewMode = (value: unknown): "list" | "compact" | "grid" =>
+  value === "grid" || value === "compact" ? value : "list";
 
 const normalizeDirectorySortMode = (value: unknown): FileEntrySortMode =>
   value === "modified" || value === "size" || value === "type" ? value : "name";
@@ -300,7 +301,8 @@ export const createInitialState = (persisted = loadPersistedState()) => {
     : initialConnection.deviceName;
   const savedDevices = normalizeSavedDevices(persisted?.savedDevices);
   return {
-    localFolders: [] as (FolderInfo & { browseOnly?: boolean; downloads?: boolean; createdLocally?: boolean })[],
+    localFolders: [] as (FolderInfo & { browseOnly?: boolean; downloads?: boolean; createdLocally?: boolean;
+      storageBackend?: "native" })[],
     activeTab:
       persisted?.activeTab === "devices" ||
       persisted?.activeTab === "folders" ||
@@ -381,6 +383,8 @@ export const createInitialState = (persisted = loadPersistedState()) => {
       exclusions: [] as Array<{ folderId: string; path: string; kind: "folder" | "file" }>,
       ignorePatternsByFolder: {} as Record<string, string[]>,
       pausedFolderIds: new Set<string>(),
+      /** Folders this device mirrors completely by choice; native directories always do. */
+      wholeFolderSyncIds: new Set<string>(),
       downloadedFiles: [] as CachedFileRecord[],
       cachedFileKeys: new Set<string>(),
       staleFileKeys: new Set<string>(),
@@ -556,6 +560,17 @@ export interface OfflineDirectorySnapshot {
   versionKey: string;
   loadedAtMs: number;
 }
+
+/** Copies the per-folder selection settings the folder views render. */
+export const applyFolderSelectionSettings = (state: AppState, settings: SyncpeerProfileSettings) => {
+  const folders = Object.entries(settings.folders);
+  state.favorites.exclusions = folders.flatMap(([, folder]) => folder.exclusions);
+  state.favorites.ignorePatternsByFolder = Object.fromEntries(folders
+    .map(([folderId, folder]) => [folderId, [...folder.ignorePatterns]]));
+  state.favorites.pausedFolderIds = new Set(folders.filter(([, folder]) => folder.paused).map(([id]) => id));
+  state.favorites.wholeFolderSyncIds = new Set(folders
+    .filter(([, folder]) => folder.sync === "whole-folder").map(([id]) => id));
+};
 
 export const pushSessionLog = (
   state: AppState,
@@ -757,9 +772,6 @@ export const isIntroducerDevice = (state: AppState, deviceId: string) =>
 
 export const currentSourceIsIntroducer = (state: AppState) =>
   state.session.isConnected && isIntroducerDevice(state, currentSourceDeviceId(state));
-
-export const favoriteKeys = (state: AppState) =>
-  new Set(state.favorites.items.map((item) => item.key));
 
 export const visibleBreadcrumbs = (state: AppState) =>
   breadcrumbSegments(

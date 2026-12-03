@@ -288,13 +288,13 @@ async function attachSharedFolder() {
       // list, which invalidates chained element references.
       const favoritePressed = () => browser.execute((id: string) => {
         const button = document.querySelector(`[data-testid='folder-root-${id}']`)?.closest("li")
-          ?.querySelector("button[aria-label='Toggle favorite']");
+          ?.querySelector("button[aria-label='Sync whole folder']");
         return button?.getAttribute("aria-pressed") === "true";
       }, folderId);
       if (!await favoritePressed()) {
         const clicked = await browser.execute((id: string) => {
           const button = document.querySelector(`[data-testid='folder-root-${id}']`)?.closest("li")
-            ?.querySelector("button[aria-label='Toggle favorite']");
+            ?.querySelector("button[aria-label='Sync whole folder']");
           if (!(button instanceof HTMLButtonElement) || button.disabled) return false;
           button.click();
           return true;
@@ -664,11 +664,11 @@ describe("Packaged desktop to Android pairing", () => {
           return {
             rootPresent: Boolean(row),
             rootInteractive: row?.getAttribute("role") === "button",
-            rootLocked: [...row?.querySelectorAll(".item-meta") ?? []].some(element =>
-              element.textContent?.trim() === "receive-encrypted | locked"),
-            rootUnlocked: [...row?.querySelectorAll(".item-meta") ?? []].some(element =>
-              element.textContent?.trim() === "receive-encrypted | unlocked"),
-            rootFavorite: row?.closest("li")?.querySelector("button[aria-label='Toggle favorite']")
+            rootLocked: [...row?.querySelectorAll(".status-chip") ?? []].some(element =>
+              element.textContent?.trim() === "locked"),
+            rootUnlocked: [...row?.querySelectorAll(".status-chip") ?? []].some(element =>
+              element.textContent?.trim() === "unlocked"),
+            rootFavorite: row?.closest("li")?.querySelector("button[aria-label='Sync whole folder']")
               ?.getAttribute("aria-pressed") === "true",
             folderOpen: Boolean(document.querySelector("#folder-upload-input")),
             settingsOpen: Boolean(document.querySelector("[data-testid='folder-settings-page']")),

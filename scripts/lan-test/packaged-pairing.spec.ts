@@ -313,7 +313,8 @@ async function waitForSessionFolder(
         const title = [...document.querySelectorAll(".item-title")]
           .find(element => element.textContent?.trim() === folderName);
         const row = title?.closest("[data-testid^='folder-root-']");
-        return Boolean(row && /receive-encrypted\s*\|\s*unlocked/i.test(row.textContent ?? ""));
+        return [...row?.querySelectorAll(".status-chip") ?? []]
+          .some(chip => chip.textContent?.trim() === "unlocked");
       }, name);
     },
     { timeout: 120_000, timeoutMsg },
@@ -662,7 +663,7 @@ async function attachAndFavoriteSharedFolder(peer: WebdriverIO.Browser) {
     `//li[.//*[contains(@class,'item-title') and normalize-space()=${JSON.stringify(folderName)}]]`,
   );
   await root.waitForExist({ timeout: 30_000 });
-  const favorite = root.$("button[aria-label='Toggle favorite']");
+  const favorite = root.$("button[aria-label='Sync whole folder']");
   if ((await favorite.getAttribute("aria-pressed")) !== "true") {
     const selected = await peer.execute((name) => {
       const title = [...document.querySelectorAll(".item-title")].find(
@@ -670,7 +671,7 @@ async function attachAndFavoriteSharedFolder(peer: WebdriverIO.Browser) {
       );
       const button = title
         ?.closest("li")
-        ?.querySelector("button[aria-label='Toggle favorite']");
+        ?.querySelector("button[aria-label='Sync whole folder']");
       if (!(button instanceof HTMLButtonElement) || button.disabled)
         return false;
       button.click();

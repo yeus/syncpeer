@@ -21,7 +21,6 @@
   const breadcrumbs = screen === "sync"
     ? [{ key: "photos", label: "Family photos", targetFolderId: "photos", targetPath: "" }]
     : [];
-  const favoriteKeys = new Set(["folder:photos:"]);
   const switchTab = (tab: "favorites" | "folders" | "devices") => { app.activeTab = tab; };
 </script>
 
@@ -65,7 +64,7 @@
         {#if !app.session.currentFolderId}
           <button class="new-folder-action" type="button">New shared folder</button>
         {/if}
-        <FoldersTab {app} {rootFolders} localCopyFolders={[]} {breadcrumbs} {favoriteKeys}
+        <FoldersTab {app} {rootFolders} localCopyFolders={[]} {breadcrumbs}
           onGoToRootView={noop}
           onGoToBreadcrumb={noop}
           onOpenFolderRoot={noop}
@@ -85,6 +84,7 @@
           onCancelDownload={noop}
           onCancelTransfers={noop}
           onToggleFavorite={noop}
+          onToggleFolderSync={noop}
           isFolderLocked={() => false}
           folderLockLabel={() => ""}
           folderState={id => app.session.folders.find(folder => folder.id === id)}

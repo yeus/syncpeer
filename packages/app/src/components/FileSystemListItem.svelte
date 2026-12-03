@@ -13,11 +13,12 @@
   import FileText from "lucide-svelte/icons/file-text";
   import FileVideo from "lucide-svelte/icons/file-video";
   import Folder from "lucide-svelte/icons/folder";
-  import Settings from "lucide-svelte/icons/settings";
+  import FolderSync from "lucide-svelte/icons/folder-sync";
   import Star from "lucide-svelte/icons/star";
   import Trash2 from "lucide-svelte/icons/trash-2";
   import History from "lucide-svelte/icons/history";
   import RefreshCw from "lucide-svelte/icons/refresh-cw";
+  import RefreshCwOff from "lucide-svelte/icons/refresh-cw-off";
   import Upload from "lucide-svelte/icons/upload";
   import X from "lucide-svelte/icons/x";
   import ListRow from "./ListRow.svelte";
@@ -33,9 +34,12 @@
     passwordError: string;
     locked: boolean;
     canBrowseLocally?: boolean;
-    isFavorite: boolean;
+    /** This device mirrors every file of the folder (always true for a real local directory). */
+    wholeFolderSync: boolean;
     hasCachedRoot: boolean;
     localOnly?: boolean;
+    /** Files live in a real local directory instead of Syncpeer's encrypted storage. */
+    localDirectory?: boolean;
     statsText: string;
   }
 
@@ -102,7 +106,8 @@
     isOpeningCachedFile: boolean;
     isRemovingCachedFile: boolean;
     isClearingCache: boolean;
-    viewMode?: "list" | "grid";
+    viewMode?: "list" | "compact" | "grid";
+    onToggleFolderSync?: (folderId: string) => void;
     onOpenFolderRoot?: (folderId: string) => void;
     onOpenDirectory?: (folderId: string, path: string) => void;
     onOpenFavorite?: (favorite: { folderId: string; path: string; kind: "folder" | "file" }) => void;
@@ -146,6 +151,7 @@
     onOpenOrDownloadFile = () => {},
     onOpenVersions = () => {},
     onOpenFolderSettings,
+    onToggleFolderSync = () => {},
   }: Props = $props();
 
   const rowTitle = (value: FileSystemItem) => {
@@ -154,6 +160,16 @@
     }
     return value.name;
   };
+
+  const rootMetaText = (value: RootFolderItem) => value.localOnly
+    ? "Local files retained · not offered by connected peer"
+    : [value.readOnly ? "read-only" : "read-write",
+      value.wholeFolderSync ? "whole folder synced" : "favorites only", value.statsText].join(" · ");
+
+  const syncToggleTitle = (value: RootFolderItem) => value.localDirectory
+    ? "A local directory always mirrors the whole folder; pause it in folder settings"
+    : value.wholeFolderSync ? "Syncing the whole folder; click to sync favorites only"
+      : "Syncing favorites only; click to sync the whole folder";
 
   const itemTestId = (value: FileSystemItem) => {
     if (value.kind === "root-folder") return `folder-root-${value.folderId}`;
@@ -340,7 +356,9 @@
       {/if}
       <div class="item-title-row">
       <span class={`item-icon ${viewMode === "grid" ? "item-icon-grid" : ""}`} aria-hidden="true">
-        {#if leadingKind(item) === "folder"}
+        {#if item.kind === "root-folder" && item.wholeFolderSync}
+          <FolderSync size={16} />
+        {:else if leadingKind(item) === "folder"}
           <Folder size={16} />
         {:else if leadingKind(item) === "symlink"}
           <FileSymlink size={16} />
@@ -377,18 +395,18 @@
       {#if item.kind === "root-folder" && item.localOnly}
         <StatusChip tone="offline" small>No longer shared</StatusChip>
       {/if}
+      {#if item.kind === "root-folder" && item.localDirectory}
+      <StatusChip tone="online" small title="Files are stored in a real folder on this device">Local folder</StatusChip>
+      {/if}
       {#if item.kind === "root-folder" && item.encrypted}
         <StatusChip tone={item.locked ? "offline" : "online"} small>{item.lockLabel}</StatusChip>
       {/if}
       </div>
 
       {#if item.kind === "root-folder"}
-        <div class="item-meta">{item.localOnly ? "Local files retained · not offered by connected peer" : `${item.readOnly ? "read-only" : "read-write"} | ${item.statsText}`}</div>
-        {#if item.encrypted}
-          <div class="item-meta">receive-encrypted | {item.lockLabel}</div>
-          {#if item.passwordError}
-            <div class="item-meta">{item.passwordError}</div>
-          {/if}
+        <div class="item-meta">{rootMetaText(item)}</div>
+        {#if item.encrypted && item.passwordError}
+          <div class="item-meta">{item.passwordError}</div>
         {/if}
       {:else if item.kind === "folder-entry"}
         {#if item.entryType === "directory"}
@@ -446,7 +464,9 @@
     {/if}
     <div class="item-title-row">
     <span class={`item-icon ${viewMode === "grid" ? "item-icon-grid" : ""}`} aria-hidden="true">
-      {#if leadingKind(item) === "folder"}
+      {#if item.kind === "root-folder" && item.wholeFolderSync}
+        <FolderSync size={16} />
+      {:else if leadingKind(item) === "folder"}
         <Folder size={16} />
       {:else if leadingKind(item) === "symlink"}
         <FileSymlink size={16} />
@@ -480,18 +500,18 @@
       <StatusChip tone="offline" small>Stale</StatusChip>
     {/if}
 
+    {#if item.kind === "root-folder" && item.localDirectory}
+    <StatusChip tone="online" small title="Files are stored in a real folder on this device">Local folder</StatusChip>
+    {/if}
     {#if item.kind === "root-folder" && item.encrypted}
       <StatusChip tone={item.locked ? "offline" : "online"} small>{item.lockLabel}</StatusChip>
     {/if}
     </div>
 
     {#if item.kind === "root-folder"}
-      <div class="item-meta">{item.readOnly ? "read-only" : "read-write"} | {item.statsText}</div>
-      {#if item.encrypted}
-        <div class="item-meta">receive-encrypted | {item.lockLabel}</div>
-        {#if item.passwordError}
-          <div class="item-meta">{item.passwordError}</div>
-        {/if}
+      <div class="item-meta">{rootMetaText(item)}</div>
+      {#if item.encrypted && item.passwordError}
+        <div class="item-meta">{item.passwordError}</div>
       {/if}
     {:else if item.kind === "folder-entry"}
       {#if item.entryType === "directory"}
@@ -539,12 +559,6 @@
 
   <div slot="actions" class="actions-col">
     {#if item.kind === "root-folder"}
-      {#if onOpenFolderSettings}
-        <button class="row-action" data-testid={`folder-settings-${item.folderId}`}
-          onclick={() => onOpenFolderSettings?.(item.folderId)} aria-label="Folder settings" title="Folder settings">
-          <Settings size={16} />
-        </button>
-      {/if}
       {#if item.hasCachedRoot}
         <button
           class="row-action"
@@ -557,15 +571,19 @@
       {/if}
       {#if !item.localOnly}
       <button
-        class="row-action"
-        onclick={() => onToggleFavorite(item.folderId, "", item.name, "folder")}
-        aria-label="Toggle favorite"
-        aria-pressed={item.isFavorite}
+        class="row-action folder-sync-toggle"
+        class:folder-sync-on={item.wholeFolderSync}
+        data-testid={`folder-sync-${item.folderId}`}
+        onclick={() => onToggleFolderSync(item.folderId)}
+        disabled={item.localDirectory}
+        aria-label="Sync whole folder"
+        aria-pressed={item.wholeFolderSync}
+        title={syncToggleTitle(item)}
       >
-        {#if item.isFavorite}
-          <Star size={16} class="favorite-star-on" fill="currentColor" />
+        {#if item.wholeFolderSync}
+          <RefreshCw size={16} />
         {:else}
-          <Star size={16} class="favorite-star-off" />
+          <RefreshCwOff size={16} />
         {/if}
       </button>
       {/if}
@@ -839,6 +857,18 @@
 
   .favorite-star-on {
     color: var(--state-star);
+  }
+
+  .folder-sync-toggle {
+    color: var(--text-muted);
+  }
+
+  .folder-sync-on {
+    color: var(--color-primary-strong);
+  }
+
+  .folder-sync-on:disabled {
+    opacity: 1;
   }
   @media (pointer: coarse) {
     .row-action { min-width: 44px; min-height: 44px; }

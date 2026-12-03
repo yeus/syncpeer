@@ -3119,7 +3119,8 @@ const openAndroidFolder = async (cdp, clearCache = false, attachDocuments = true
           'document.querySelector("[data-testid=tab-folders]") !== null',
           "folder overview after password submission", 30_000);
         await waitForUiCondition(cdp,
-          `document.body?.innerText?.includes("receive-encrypted | unlocked") === true`,
+          `[...document.querySelectorAll(${JSON.stringify(`[data-testid="folder-root-${targetFolderId}"] .status-chip`)})]
+            .some(chip => chip.textContent?.trim() === "unlocked")`,
           "encrypted folder verified as unlocked", 90_000);
         await ensureAndroidFolderAttached(cdp);
         // Reattempt navigation only while still on this exact settings page.
@@ -3569,10 +3570,17 @@ const openFolderSettings = async (cdp, folderId = targetFolderId) => {
     'document.querySelector("[data-testid=tab-folders]") !== null', "folder tab");
   await clickUiTestId(cdp, "tab-folders");
   await cdp.evaluate(`document.querySelector("button.crumb-button")?.click()`);
+  // Root rows open the folder (or its settings when locked); settings live in the folder toolbar.
   await waitForUiCondition(cdp,
-    `document.querySelector(${JSON.stringify(`[data-testid="folder-settings-${folderId}"]`)}) !== null`,
-    "selected folder settings menu", 30_000);
-  await clickUiTestId(cdp, `folder-settings-${folderId}`);
+    `document.querySelector(${JSON.stringify(`[data-testid="folder-root-${folderId}"]`)}) !== null`,
+    "selected folder row", 30_000);
+  await clickUiTestId(cdp, `folder-root-${folderId}`);
+  await waitForUiCondition(cdp, `document.querySelector("[data-testid=folder-settings-page]") !== null ||
+    document.querySelector(${JSON.stringify(`[data-testid="folder-settings-${folderId}"]`)}) !== null`,
+  "folder settings page or folder toolbar", 30_000);
+  if (!await cdp.evaluate('document.querySelector("[data-testid=folder-settings-page]") !== null')) {
+    await clickUiTestId(cdp, `folder-settings-${folderId}`);
+  }
   await waitForUiCondition(cdp,
     'document.querySelector("[data-testid=folder-settings-page]") !== null', "folder settings page");
 };

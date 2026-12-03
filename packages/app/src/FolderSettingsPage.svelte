@@ -422,7 +422,7 @@
     {#if !folder && peerId && encrypted}
       <section>
         <h2>Register or recover this encrypted peer folder</h2>
-        <p>Registration keeps the root browsable; only favorites download automatically.</p>
+        <p>Registration keeps the root browsable. Afterwards choose whether this device syncs the whole folder or only favorites.</p>
         <form onsubmit={event => { event.preventDefault(); void importFolder(); }}>
           <PasswordInput label="Folder password (blank uses recovered credentials)"
             secretLabel="folder password" bind:value={importPassword} autocomplete="off" />
@@ -508,8 +508,21 @@
             }}>Add holder</button>
           </section>
         {/if}
+        <fieldset data-testid="folder-sync-mode">
+          <legend>Sync on this device</legend>
+          {#if folder?.storageBackend === "native"}
+            <p>A local directory always mirrors the whole folder in both directions. Use pause to stop syncing.</p>
+          {:else}
+            <label><input type="radio" name="folder-sync-mode" checked={folderSettings.sync === "whole-folder"}
+              onchange={() => updateFolder(folderId, value => ({ ...value, sync: "whole-folder" }))} />
+              Whole folder: keep every file on this device in sync</label>
+            <label><input type="radio" name="folder-sync-mode" checked={folderSettings.sync !== "whole-folder"}
+              onchange={() => updateFolder(folderId, value => ({ ...value, sync: undefined }))} />
+              Favorites only: download starred items; other files stay online until opened</label>
+          {/if}
+        </fieldset>
         <label><input type="checkbox" checked={folderSettings.paused}
-          onchange={event => updateFolder(folderId, value => ({ ...value, paused: event.currentTarget.checked }))} /> Pause favorite synchronization</label>
+          onchange={event => updateFolder(folderId, value => ({ ...value, paused: event.currentTarget.checked }))} /> Pause synchronization</label>
         <label>Ignored patterns
           <textarea rows="8" value={patternDraft}
             oninput={event => { patternDraft = event.currentTarget.value; }}></textarea>
@@ -563,7 +576,8 @@
               <div data-testid="folder-conversion-preview">
                 <h3>Merge preview</h3>
                 <p>Your existing local files keep their names. A remote file with different content at the same
-                  path is preserved as a <code>.sync-conflict-*</code> copy.</p>
+                  path is preserved as a <code>.sync-conflict-*</code> copy. After the switch this directory mirrors the
+                  whole folder in both directions; pause the folder to stop syncing.</p>
                 {#if conversion.peerComparison}
                   <p>Compared with the peer's file list from
                     {new Date(conversion.peerComparison.loadedAtMs).toLocaleString()}

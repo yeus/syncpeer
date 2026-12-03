@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { classifyFavoritePath } from "@syncpeer/core/browser";
+  import { classifyFavoritePath, folderSyncSelection } from "@syncpeer/core/browser";
   import type {
     BreadcrumbSegment,
     CachedFileRecord,
@@ -11,6 +11,7 @@
   import { directoryPlaceholder, folderRootEmptyNotice, shouldRenderFolderRootList } from "../app/connectionNotices.ts";
   import LayoutGrid from "lucide-svelte/icons/layout-grid";
   import List from "lucide-svelte/icons/list";
+  import Rows3 from "lucide-svelte/icons/rows-3";
   import FolderOpen from "lucide-svelte/icons/folder-open";
   import type { FolderEntryItem, RootFolderItem } from "./FileSystemListItem.svelte";
   import Breadcrumbs from "./Breadcrumbs.svelte";
@@ -29,7 +30,6 @@
       stats?: FolderInfo["stats"];
     }>;
     localCopyFolders: Props["rootFolders"];
-    favoriteKeys: Set<string>;
     onGoToRootView: () => void;
     onGoToBreadcrumb: (segment: BreadcrumbSegment) => void;
     onOpenFolderRoot: (folderId: string) => void;
@@ -39,7 +39,7 @@
     onSetDirectoryPageSize: (size: number) => void;
     onSetDirectorySortMode: (mode: FileEntrySortMode) => void;
     onSetDirectoryNameFilter: (nameFilter: string) => void;
-    onSetDirectoryViewMode: (mode: "list" | "grid") => void;
+    onSetDirectoryViewMode: (mode: "list" | "compact" | "grid") => void;
     onOpenCachedDirectory: (folderId: string, path: string) => void;
     onOpenCachedFile: (folderId: string, path: string) => void;
     onOpenCachedFileDirectory: (folderId: string, path: string) => void;
@@ -49,6 +49,7 @@
     onCancelDownload: (folderId?: string, path?: string) => void;
     onCancelTransfers: () => void;
     onToggleFavorite: (folderId: string, path: string, name: string, kind: "folder" | "file") => void;
+    onToggleFolderSync: (folderId: string) => void;
     isFolderLocked: (folderId: string) => boolean;
     folderLockLabel: (folderId: string) => string;
     folderState: (folderId: string) => FolderInfo | undefined;
@@ -57,7 +58,7 @@
     directoryPage: number;
     directoryTotalPages: number;
     directoryPageSize: number;
-    directoryViewMode: "list" | "grid";
+    directoryViewMode: "list" | "compact" | "grid";
     directorySortMode: FileEntrySortMode;
     directoryNameFilter: string;
     formatBytes: (value: number) => string;
@@ -70,7 +71,6 @@
     app,
     breadcrumbs,
     rootFolders,
-    favoriteKeys,
     localCopyFolders,
     onGoToRootView,
     onGoToBreadcrumb,
@@ -91,6 +91,7 @@
     onCancelDownload,
     onCancelTransfers,
     onToggleFavorite,
+    onToggleFolderSync,
     isFolderLocked,
     folderLockLabel,
     folderState,
@@ -158,6 +159,16 @@
     return parts.join(" | ");
   };
 
+  const isLocalDirectory = (folderId: string) =>
+    app.localFolders.some(local => local.id === folderId && local.storageBackend === "native");
+  // Entries inside a whole-folder sync are selected exactly as the sync engine selects them.
+  let currentSyncSelection = $derived(folderSyncSelection(app.session.currentFolderId, {
+    favorites: app.favorites.items.filter(item => item.folderId === app.session.currentFolderId),
+    sync: app.favorites.wholeFolderSyncIds.has(app.session.currentFolderId) ? "whole-folder" : undefined,
+  }, isLocalDirectory(app.session.currentFolderId) ? "native" : "virtual"));
+  const viewModeLabels = { list: "List", compact: "Compact", grid: "Grid" } as const;
+  let rootViewMode: "list" | "compact" = $derived(directoryViewMode === "compact" ? "compact" : "list");
+
   let rootRows = $derived.by(() =>
     rootFolders.map(
       (folder): RootFolderItem => ({
@@ -170,7 +181,8 @@
         passwordError: folderUnlockError(app, folder.id),
         locked: isFolderLocked(folder.id),
         canBrowseLocally: app.localFolders.some(local => local.id === folder.id),
-        isFavorite: favoriteKeys.has(`folder:${folder.id}:`),
+        localDirectory: isLocalDirectory(folder.id),
+        wholeFolderSync: isLocalDirectory(folder.id) || app.favorites.wholeFolderSyncIds.has(folder.id),
         hasCachedRoot: app.favorites.cachedFileKeys.has(`${folder.id}:`),
         statsText: folderStatsText(folder.stats),
       }),
@@ -182,7 +194,8 @@
     lockLabel: folderLockLabel(folder.id),
     passwordError: folderUnlockError(app, folder.id),
     locked: isFolderLocked(folder.id),
-    canBrowseLocally: true, isFavorite: false, localOnly: true,
+    canBrowseLocally: true, wholeFolderSync: false, localOnly: true,
+    localDirectory: isLocalDirectory(folder.id),
     hasCachedRoot: app.favorites.cachedFileKeys.has(`${folder.id}:`),
     statsText: folderStatsText(folder.stats),
   })));
@@ -200,7 +213,7 @@
           folderId: app.session.currentFolderId,
           path: entry.path,
           kind: entry.type === "directory" ? "folder" : "file",
-        }, app.favorites.items, app.favorites.exclusions,
+        }, currentSyncSelection, app.favorites.exclusions,
         app.favorites.ignorePatternsByFolder[app.session.currentFolderId]);
         return {
           kind: "folder-entry",
@@ -277,6 +290,23 @@
     folderRootEmptyNotice(app.session.isConnected, rootRows.length + localCopyRows.length),
   );
 </script>
+
+{#snippet viewModeToggle(modes: Array<"list" | "compact" | "grid">, current: string)}
+  <div class="view-toggle" role="group" aria-label="Directory view mode">
+    {#each modes as mode (mode)}
+      <button
+        class={`ghost compact-toggle ${current === mode ? "active" : ""}`}
+        data-testid={`view-mode-${mode}`}
+        onclick={() => onSetDirectoryViewMode(mode)}
+        aria-pressed={current === mode}
+        title={`${viewModeLabels[mode]} view`}
+      >
+        {#if mode === "list"}<List size={15} />{:else if mode === "compact"}<Rows3 size={15} />{:else}<LayoutGrid size={15} />{/if}
+        {viewModeLabels[mode]}
+      </button>
+    {/each}
+  </div>
+{/snippet}
 <Panel>
   {#if !shouldRenderFolderRootList(app.session.isConnected, rootRows.length + localCopyRows.length)}
     <p class="empty" data-testid="folder-root-empty-notice">{rootEmptyNotice}</p>
@@ -333,26 +363,7 @@
           Open Local
         </button>
         <button class="ghost compact-toggle" data-testid="folder-filter-toggle" aria-label="Filter and sort" title="Filter and sort" aria-expanded={showFilters} class:active={showFilters || Boolean(directoryNameFilter.trim()) || directorySortMode !== "name"} onclick={() => { showFilters = !showFilters; }}><Filter size={18} /></button>
-        <div class="view-toggle" role="group" aria-label="Directory view mode">
-          <button
-            class={`ghost compact-toggle ${directoryViewMode === "list" ? "active" : ""}`}
-            onclick={() => onSetDirectoryViewMode("list")}
-            aria-pressed={directoryViewMode === "list"}
-            title="List view"
-          >
-            <List size={15} />
-            List
-          </button>
-          <button
-            class={`ghost compact-toggle ${directoryViewMode === "grid" ? "active" : ""}`}
-            onclick={() => onSetDirectoryViewMode("grid")}
-            aria-pressed={directoryViewMode === "grid"}
-            title="Grid view"
-          >
-            <LayoutGrid size={15} />
-            Grid
-          </button>
-        </div>
+        {@render viewModeToggle(["list", "compact", "grid"], directoryViewMode)}
         <!-- Folder settings stay reachable at any depth, not only from the root list. -->
         <button
           class="ghost compact-toggle"
@@ -383,7 +394,10 @@
     {/if}
 
     {#if !app.session.currentFolderId}
-      <ul class="list">
+      {#if rootRows.length > 0}
+        <div class="actions root-actions">{@render viewModeToggle(["list", "compact"], rootViewMode)}</div>
+      {/if}
+      <ul class={`list root-list list-${rootViewMode}`}>
         {#if rootRows.length === 0}
           <li class="empty" data-testid="folder-root-empty-notice">
             {rootEmptyNotice ?? "No folders available."}
@@ -398,7 +412,8 @@
               {onOpenFolderRoot}
               {onOpenFolderSettings}
               onOpenCachedDirectory={onOpenCachedDirectory}
-              onToggleFavorite={onToggleFavorite}
+              {onToggleFolderSync}
+              viewMode={rootViewMode}
             />
           {/each}
         {/if}
@@ -410,14 +425,14 @@
         </button>
         {#if showLocalCopies}
           <p class="hint">Not shared by the connected peer. Local files and pending changes are preserved; automatic sync is unavailable.</p>
-          <ul class="list" data-testid="local-copies-list">
+          <ul class={`list root-list list-${rootViewMode}`} data-testid="local-copies-list">
             {#each localCopyRows as item (item.folderId)}
               <FileSystemListItem {item}
                 isOpeningCachedFile={app.favorites.isOpeningCachedFile}
                 isRemovingCachedFile={app.favorites.isRemovingCachedFile}
                 isClearingCache={app.favorites.isClearingCache}
                 {onOpenFolderRoot} {onOpenFolderSettings}
-                onOpenCachedDirectory={onOpenCachedDirectory} />
+                onOpenCachedDirectory={onOpenCachedDirectory} viewMode={rootViewMode} />
             {/each}
           </ul>
         {/if}
@@ -433,7 +448,7 @@
           <span class="directory-status-inline">{directoryStatusText}</span>
         {/if}
       </div>
-      <ul class={`list ${directoryViewMode === "grid" ? "list-grid" : ""}`}>
+      <ul class={`list list-${directoryViewMode}`}>
         {#if directoryPlaceholderText}
           <li class="empty">{directoryPlaceholderText}</li>
         {:else}
@@ -555,6 +570,45 @@
     background: var(--color-primary-soft);
     border-color: transparent;
     color: var(--color-primary-strong);
+  }
+
+  .root-actions {
+    justify-content: flex-end;
+  }
+
+  /* Default root list: title row plus one metadata line, with tighter spacing. */
+  .root-list :global(.list-item) {
+    padding: 0.3rem 0.5rem;
+  }
+
+  .root-list :global(.item-meta) {
+    line-height: 1.25;
+  }
+
+  /* Compact: one line per row; metadata is truncated beside the title. */
+  .list-compact :global(.list-item) {
+    padding: 0.15rem 0.45rem;
+  }
+
+  .list-compact :global(.item-main-hit) {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 0;
+  }
+
+  .list-compact :global(.item-title-row) {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+
+  .list-compact :global(.item-meta) {
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .list-grid {

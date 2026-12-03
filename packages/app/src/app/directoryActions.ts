@@ -337,6 +337,25 @@ class DirectoryActionsRuntime {
     await this.syncStarredFiles();
   };
 
+  /** Switches this device between mirroring the whole folder and syncing only its favorites. */
+  private toggleFolderSync = async (folderId: string) => {
+    const previous = this.state.favorites.wholeFolderSyncIds;
+    const enable = !previous.has(folderId);
+    const next = new Set(previous);
+    if (enable) next.add(folderId); else next.delete(folderId);
+    this.state.favorites.wholeFolderSyncIds = next;
+    try {
+      const settings = await this.client.loadProfileSettings();
+      const folder = settings.folders[folderId] ?? defaultFolderSettings();
+      settings.folders[folderId] = { ...folder, sync: enable ? "whole-folder" : undefined };
+      await this.client.saveProfileSettings(settings);
+      await this.syncStarredFiles();
+    } catch (error) {
+      this.state.favorites.wholeFolderSyncIds = previous;
+      reportActionError(this.state, "folder_sync.toggle.failed", error, { folderId });
+    }
+  };
+
   private removeFavorite = async (favorite: AppState["favorites"]["items"][number]) => {
     const previous = this.state.favorites.items;
     this.state.favorites.items = previous.filter((item) => item.key !== favorite.key);
@@ -471,6 +490,7 @@ class DirectoryActionsRuntime {
       setDirectorySortMode: this.setDirectorySortMode,
       setDirectoryNameFilter: this.setDirectoryNameFilter,
       toggleFavorite: this.toggleFavorite,
+      toggleFolderSync: this.toggleFolderSync,
       removeFavorite: this.removeFavorite,
       openFavorite: this.openFavorite,
       openDownloadedFilesPanel: this.openDownloadedFilesPanel,

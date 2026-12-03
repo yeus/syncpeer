@@ -35,6 +35,7 @@
   let managedStorage = $state(true), selectedFolderId = $state("photos");
   let password = $state("synthetic-folder-password");
   let folderLocked = $state(true);
+  let folderLocalDirectory = $state(false);
   let diagnosticsCopied = $state(false);
   let generationLoggerBroken = $state(false);
   let biometricStatusChecks = $state(0);
@@ -118,6 +119,9 @@
 <button data-testid="uninitialized-fixture" onclick={() => { phase = "uninitialized"; personalSpaceEnabled = false; }}>Reset fixture</button>
 <button data-testid="personal-space-enabled-fixture" onclick={() => { personalSpaceEnabled = true; }}>Enable Personal Space fixture</button>
 <button data-testid="browser-fixture" onclick={() => { managedStorage = false; }}>Browser fixture</button>
+<button data-testid="folder-list-fixture" onclick={() => {
+  app.session.isConnected = true; app.session.currentFolderId = ""; page = "folders";
+}}>Folder list fixture</button>
 <button data-testid="onboarding-fixture" onclick={() => { page = "onboarding"; }}>Onboarding fixture</button>
 <button data-testid="break-generation-logger-fixture" onclick={() => { generationLoggerBroken = true; }}>Break diagnostic logger</button>
 <button data-testid="reset-local-name-fixture" onclick={() => {
@@ -145,11 +149,15 @@
   <button data-testid="directory-fixture" onclick={() => openDirectoryFixture("trip/2024")}>Directory fixture</button>
   <button data-testid="directory-root-fixture" onclick={() => openDirectoryFixture("")}>Directory root fixture</button>
   <button data-testid="lock-folder-fixture" onclick={() => { folderLocked = true; }}>Lock folder fixture</button>
+  <button data-testid="local-directory-fixture" onclick={() => { folderLocalDirectory = true; }}>Local directory fixture</button>
   <ul><FileSystemListItem item={{ kind: "root-folder", folderId: "photos", name: "Photos", readOnly: false,
-    encrypted: true, lockLabel: folderLocked ? "locked" : "unlocked", passwordError: "", locked: folderLocked, isFavorite: false,
-    hasCachedRoot: false, statsText: "synthetic folder" }} isOpeningCachedFile={false}
+    encrypted: true, lockLabel: folderLocked ? "locked" : "unlocked", passwordError: "", locked: folderLocked,
+    wholeFolderSync: folderLocalDirectory, hasCachedRoot: false, localDirectory: folderLocalDirectory,
+    statsText: "synthetic folder" }} isOpeningCachedFile={false}
     isRemovingCachedFile={false} isClearingCache={false}
+    onOpenFolderRoot={id => { selectedFolderId = id; page = "folder"; }}
     onOpenFolderSettings={id => { selectedFolderId = id; page = "folder"; }} /></ul>
+  <!-- Opening the row stands in for entering the folder and using its toolbar settings action. -->
 {:else if page === "general"}
   <SettingsPage {section} onBack={settingsBack} onSelect={next => { section = next; }}>
     {#if section === "personal-space" || section === "synchronization" || section === "storage" || section === "security"}
@@ -202,7 +210,7 @@
       ...(directoryPath ? [{ key: `photos:${directoryPath}`, label: directoryPath.split("/").at(-1)!,
         targetFolderId: "photos", targetPath: directoryPath }] : []),
     ]}
-    rootFolders={[]} localCopyFolders={[]} favoriteKeys={new Set()} entries={[]}
+    rootFolders={[]} localCopyFolders={[]} entries={[]}
     directoryPage={0} directoryTotalPages={1} directoryPageSize={100}
     directoryViewMode="list" directorySortMode="name" directoryNameFilter=""
     formatBytes={value => `${value} B`} formatModified={() => "synthetic"}
@@ -211,7 +219,7 @@
     onSetDirectorySortMode={() => {}} onSetDirectoryNameFilter={() => {}} onSetDirectoryViewMode={() => {}}
     onOpenCachedDirectory={() => {}} onOpenCachedFile={() => {}} onOpenCachedFileDirectory={() => {}}
     onOpenOrDownloadFile={() => {}} onOpenVersions={() => {}} onDownloadFile={() => {}}
-    onCancelDownload={() => {}} onCancelTransfers={() => {}} onToggleFavorite={() => {}}
+    onCancelDownload={() => {}} onCancelTransfers={() => {}} onToggleFavorite={() => {}} onToggleFolderSync={() => {}}
     isFolderLocked={() => false} folderLockLabel={() => "unlocked"} folderState={() => undefined}
     downloadButtonLabel={() => "Download"} onHandleUploadClick={() => {}} onHandleUploadSelected={() => {}}
     onOpenFolderSettings={id => {
@@ -219,6 +227,29 @@
       selectedFolderId = id;
       page = "folder";
     }} />
+{:else if page === "folders"}
+  <FoldersTab {app} breadcrumbs={[]}
+    rootFolders={[{ id: "photos", name: "Photos", readOnly: false }, { id: "music", name: "Music", readOnly: true }]}
+    localCopyFolders={[]} entries={[]}
+    directoryPage={0} directoryTotalPages={1} directoryPageSize={100}
+    directoryViewMode={app.ui.directoryViewMode} directorySortMode="name" directoryNameFilter=""
+    formatBytes={value => `${value} B`} formatModified={() => "synthetic"}
+    onGoToRootView={() => {}} onGoToBreadcrumb={() => {}} onOpenFolderRoot={() => {}}
+    onOpenDirectory={() => {}} onSetDirectoryPage={() => {}} onSetDirectoryPageSize={() => {}}
+    onSetDirectorySortMode={() => {}} onSetDirectoryNameFilter={() => {}}
+    onSetDirectoryViewMode={mode => { app.ui.directoryViewMode = mode; }}
+    onOpenCachedDirectory={() => {}} onOpenCachedFile={() => {}} onOpenCachedFileDirectory={() => {}}
+    onOpenOrDownloadFile={() => {}} onOpenVersions={() => {}} onDownloadFile={() => {}}
+    onCancelDownload={() => {}} onCancelTransfers={() => {}} onToggleFavorite={() => {}}
+    onToggleFolderSync={id => {
+      record({ operation: "toggleFolderSync", folderId: id });
+      const next = new Set(app.favorites.wholeFolderSyncIds);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      app.favorites.wholeFolderSyncIds = next;
+    }}
+    isFolderLocked={() => false} folderLockLabel={() => "unlocked"} folderState={() => undefined}
+    downloadButtonLabel={() => "Download"} onHandleUploadClick={() => {}} onHandleUploadSelected={() => {}}
+    onOpenFolderSettings={() => {}} />
 {:else if page === "onboarding"}
   <PersonalSpaceOnboarding mode="create" enableInputDiagnostics suggestedName="synthetic-device" initialDeviceName=""
     {command} getDefaultDeviceId={async () => "synthetic-device"}

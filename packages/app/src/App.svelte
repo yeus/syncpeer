@@ -12,7 +12,6 @@
     isValidSyncthingDeviceId,
     normalizeDeviceId,
     type UiLogEntry,
-    type SyncpeerProfileSettings,
   } from "@syncpeer/core/browser";
   import { sanitizeDiagnosticText } from "../../shared/modules/diagnosticSanitizer.ts";
   import DiagnosticsPage from "./DiagnosticsPage.svelte";
@@ -57,7 +56,6 @@
     directoryTotalPages,
     connectionModeLabel,
     downloadButtonLabel,
-    favoriteKeys,
     folderIsLocked,
     folderLockLabel,
     folderState,
@@ -76,6 +74,7 @@
     readLegacyFolderPasswords,
     sensitiveAppState,
     activeSourceDeviceId,
+    applyFolderSelectionSettings,
   } from "./app/state.ts";
   import { peerListingFromEntries } from "@syncpeer/core/filesystem";
   import { createEncryptedUiStateStore } from "./app/encryptedUiState.ts";
@@ -443,13 +442,6 @@
     }
   }
 
-  function applyProfileSettings(settings: SyncpeerProfileSettings) {
-    app.favorites.exclusions = Object.values(settings.folders).flatMap(folder => folder.exclusions);
-    app.favorites.ignorePatternsByFolder = Object.fromEntries(Object.entries(settings.folders)
-      .map(([folderId, folder]) => [folderId, [...folder.ignorePatterns]]));
-    app.favorites.pausedFolderIds = new Set(Object.entries(settings.folders)
-      .filter(([, folder]) => folder.paused).map(([folderId]) => folderId));
-  }
 
   async function unlockWithBiometric() {
     if (!biometric) throw new Error("Biometric unlock is unavailable.");
@@ -564,7 +556,6 @@
   let activePasswords = $derived(activeFolderPasswords(app));
   let currentAdvertisedDevices = $derived(advertisedDevices(app));
   let currentAdvertisedFolders = $derived(advertisedFolders(app));
-  let currentFavoriteKeys = $derived(favoriteKeys(app));
   let currentBreadcrumbs = $derived(visibleBreadcrumbs(app));
   let currentRootFolders = $derived(rootFolderEntries(app));
   let currentLocalCopyFolders = $derived(withdrawnLocalFolderEntries(app));
@@ -1287,7 +1278,6 @@
           breadcrumbs={currentBreadcrumbs}
           rootFolders={currentRootFolders}
           localCopyFolders={currentLocalCopyFolders}
-          favoriteKeys={currentFavoriteKeys}
           onGoToRootView={actions.goToRootView}
           onGoToBreadcrumb={actions.goToBreadcrumb}
           onOpenFolderRoot={actions.openFolderRoot}
@@ -1309,6 +1299,7 @@
           onCancelDownload={transferRuntime.cancelDownload}
           onCancelTransfers={transferRuntime.cancelAll}
           onToggleFavorite={actions.toggleFavorite}
+          onToggleFolderSync={actions.toggleFolderSync}
           isFolderLocked={(folderId) => folderIsLocked(app, folderId)}
           folderLockLabel={(folderId) => folderLockLabel(app, folderId)}
           folderState={(folderId) => folderState(app, folderId)}
@@ -1404,7 +1395,7 @@
       app.devices.newSavedDeviceCustomName = "Paired Syncpeer device";
       actions.addSavedDevice();
     }}
-    onSettingsSaved={applyProfileSettings}
+    onSettingsSaved={settings => applyFolderSelectionSettings(app, settings)}
     onRotateMasterPassword={rotateMasterPassword} {biometric} />
       {/key}
     {/if}
@@ -1445,7 +1436,7 @@
       command={documentCommand} onImport={importPeerFolder}
       peerId={app.session.isConnected ? app.session.remoteDevice?.id ?? "" : ""}
       onRelease={(folderId, mode, confirmedText) => client.releaseLocalCopy(folderId, mode, confirmedText)}
-      onSettingsSaved={applyProfileSettings} onMigrate={migrateDocumentFolder}
+      onSettingsSaved={settings => applyFolderSelectionSettings(app, settings)} onMigrate={migrateDocumentFolder}
       nativeFolderMode={nativeFolderMode} chooseNativeFolder={registerNativeFolder}
       {forgetNativeFolder}
     {directFolderAccess} {listPeerFiles}

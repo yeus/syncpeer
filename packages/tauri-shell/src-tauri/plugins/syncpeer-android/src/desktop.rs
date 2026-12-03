@@ -82,6 +82,10 @@ impl<R: Runtime> SyncpeerAndroid<R> {
     Err(crate::Error::UnsupportedPlatform("register_native_direct_folder".into()))
   }
 
+  pub fn list_directories(&self, _path: &str) -> crate::Result<serde_json::Value> {
+    Err(crate::Error::UnsupportedPlatform("list_directories".into()))
+  }
+
   pub fn forget_native_folder(&self, _root_id: &str) -> crate::Result<()> {
     Err(crate::Error::UnsupportedPlatform("forget_native_folder".into()))
   }

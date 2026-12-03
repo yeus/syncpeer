@@ -1026,6 +1026,16 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun listDirectories(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(NativeFolderDirectArgs::class.java)
+      invoke.resolveObject(SafNativeRoots.listDirectories(activity, args.path))
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not read the folder.")
+    }
+  }
+
+  @Command
   fun forgetNativeFolder(invoke: Invoke) {
     try {
       val args = invoke.parseArgs(NativeFolderIdArgs::class.java)

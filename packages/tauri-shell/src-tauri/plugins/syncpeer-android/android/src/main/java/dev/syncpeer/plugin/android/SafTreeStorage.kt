@@ -49,6 +49,35 @@ private fun directPathForTreeUri(context: Context, uri: Uri): String? {
   return java.io.File(root, relative).canonicalPath
 }
 
+/** Read-only child-directory listing for the direct-path picker. */
+internal fun directDirectoryListing(root: java.io.File, path: String): Map<String, Any?> {
+  val canonicalRoot = root.canonicalFile
+  val requested = path.trim()
+  val target = if (requested.isEmpty()) canonicalRoot else java.io.File(requested).canonicalFile
+  if (!target.isDirectory) throw IllegalArgumentException("Selected folder is unavailable.")
+  val rootPath = canonicalRoot.absolutePath.trimEnd('/')
+  val targetPath = target.absolutePath.trimEnd('/')
+  if (targetPath != rootPath && !targetPath.startsWith("$rootPath/")) {
+    throw SecurityException("Selected folder is outside shared storage.")
+  }
+  val directories = target.listFiles { file ->
+    file.isDirectory && !file.name.startsWith(".")
+  } ?: throw IllegalArgumentException("Selected folder cannot be read.")
+  return mapOf(
+    "path" to target.absolutePath,
+    "parent" to if (targetPath == rootPath) null else target.parentFile?.absolutePath,
+    "directories" to directories
+      .mapNotNull { child ->
+        val canonical = try { child.canonicalFile } catch (_: Exception) { return@mapNotNull null }
+        val childPath = canonical.absolutePath.trimEnd('/')
+        if (childPath == rootPath || childPath.startsWith("$rootPath/")) {
+          mapOf("name" to child.name, "path" to canonical.absolutePath)
+        } else null
+      }
+      .sortedBy { it["name"].toString().lowercase() },
+  )
+}
+
 internal object SafNativeRoots {
   private const val PREFERENCES = "saf-native-folder-roots"
   private const val DIRECT_PREFIX = "direct:"
@@ -97,6 +126,14 @@ internal object SafNativeRoots {
   /** Optional direct access to a real directory; only when the user granted all-files access. */
   fun hasAllFilesAccess(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+
+  /** List real child directories under primary shared storage for the direct-path picker. */
+  fun listDirectories(context: Context, path: String): Map<String, Any?> {
+    if (!hasAllFilesAccess(context)) {
+      throw SecurityException("All-files access is required for a direct folder path.")
+    }
+    return directDirectoryListing(Environment.getExternalStorageDirectory(), path)
+  }
 
   fun registerDirect(context: Context, path: String): String {
     if (!hasAllFilesAccess(context)) {

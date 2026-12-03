@@ -3,6 +3,8 @@ package dev.syncpeer.plugin.android
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.file.Files
 
 class SafStorageTest {
   data class Doc(var name: String, var deleted: Boolean = false)
@@ -45,6 +47,34 @@ class SafStorageTest {
     assertTrue(directPathsOverlap("/tmp/syncpeer-camera", "/tmp/syncpeer-camera/DCIM"))
     assertTrue(directPathsOverlap("/tmp/syncpeer-camera/DCIM", "/tmp/syncpeer-camera"))
     assertFalse(directPathsOverlap("/tmp/syncpeer-camera", "/tmp/syncpeer-camera2"))
+  }
+
+  @Test fun directDirectoryListingListsOnlyReadableVisibleDirectoriesUnderTheRoot() {
+    val root = Files.createTempDirectory("syncpeer-direct-list").toFile()
+    val outside = Files.createTempDirectory("syncpeer-direct-outside").toFile()
+    try {
+      File(root, "Download").mkdirs()
+      File(root, "Documents").mkdirs()
+      File(root, ".hidden").mkdirs()
+      File(root, "file.txt").writeText("synthetic")
+      val listing = directDirectoryListing(root, "")
+      assertEquals(root.absolutePath, listing["path"])
+      assertNull(listing["parent"])
+      @Suppress("UNCHECKED_CAST")
+      val directories = listing["directories"] as List<Map<String, String>>
+      assertEquals(listOf("Documents", "Download"), directories.map { it["name"] })
+      val child = directDirectoryListing(root, File(root, "Download").absolutePath)
+      assertEquals(root.absolutePath, child["parent"])
+      assertThrows(SecurityException::class.java) {
+        directDirectoryListing(root, outside.absolutePath)
+      }
+      assertThrows(IllegalArgumentException::class.java) {
+        directDirectoryListing(root, File(root, "missing").absolutePath)
+      }
+    } finally {
+      root.deleteRecursively()
+      outside.deleteRecursively()
+    }
   }
 
   @Test fun rangesBeyondOldEndAreCacheMisses() {

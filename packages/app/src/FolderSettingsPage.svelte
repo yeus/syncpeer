@@ -5,6 +5,8 @@
   import { safeNativeFailureText } from "./app/storageErrors.ts";
   import { formatSyncthingDeviceId } from "./app/devicePolicies.ts";
   import PasswordInput from "./components/PasswordInput.svelte";
+  import DirectoryPathPicker from "./components/DirectoryPathPicker.svelte";
+  import type { DirectoryListing } from "./lib/directPath.ts";
   let { folderId, folderLabel, encrypted, locked = true, passwordDraft, passwordSaved, passwordError, actionError,
     managedStorage, onBack, onOpenGeneralSettings, onUpdatePassword, onSavePassword, onClearPassword,
     onImport, peerId, onMigrate, onRelease, onSettingsSaved, command,
@@ -34,7 +36,7 @@
       has: () => Promise<boolean>;
       request: () => Promise<boolean>;
       register: (path: string) => Promise<string>;
-      suggestions: ReadonlyArray<{ label: string; path: string }>;
+      list: (path?: string) => Promise<DirectoryListing>;
     };
     /** The connected peer's file list for this folder, or null without a connection. */
     listPeerFiles?: (folderId: string) => Promise<PeerListing | null>;
@@ -67,6 +69,7 @@
     refusals: string[]; peerComparison: PeerComparison | null } | null>(null);
   let importPassword = $state(""), importApproved = $state(false);
   let directMode = $state(false), directPath = $state(""), allFilesAccess = $state<boolean | null>(null);
+  let directoryPickerOpen = $state(false);
   let folder = $derived(status?.folders.find(value => value.id === folderId));
   let showPassword = $state(false);
 
@@ -532,16 +535,18 @@
                 <p>Android's system picker refuses some folders, such as Downloads itself. A direct path reads the
                   directory with all-files access instead; the preview stays read-only.</p>
                 {#if allFilesAccess === true}
-                  <datalist id="direct-path-suggestions" data-testid="conversion-direct-path-suggestions">
-                    {#each directFolderAccess.suggestions as suggestion (suggestion.path)}
-                      <option value={suggestion.path}>{suggestion.label}</option>
-                    {/each}
-                  </datalist>
                   <label>Absolute directory path
                     <input bind:value={directPath} data-testid="conversion-direct-path"
-                      list="direct-path-suggestions" placeholder="/storage/emulated/0/Download" />
+                      placeholder="/storage/emulated/0/Download" />
                   </label>
-                  <p class="hint">Choose a common folder or enter another absolute path.</p>
+                  <p class="hint">Choose a folder below or enter another absolute path.</p>
+                  <button type="button" disabled={busy} data-testid="conversion-direct-browse"
+                    onclick={() => { directoryPickerOpen = true; }}>Browse folders</button>
+                  {#if directoryPickerOpen}
+                    <DirectoryPathPicker initialPath={directPath.trim()} list={directFolderAccess.list}
+                      onSelect={path => { directPath = path; directoryPickerOpen = false; }}
+                      onClose={() => { directoryPickerOpen = false; }} />
+                  {/if}
                   <button disabled={busy || !directPath.trim()} data-testid="conversion-direct-preview"
                     onclick={() => void previewConversion(folder.id, directPath.trim())}>Preview this directory</button>
                 {:else if allFilesAccess === false}

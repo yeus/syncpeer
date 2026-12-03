@@ -194,14 +194,40 @@ async function runSettingsUiTest(browser) {
     "a direct path is only offered after all-files access");
   await click("[data-testid='conversion-direct-grant']");
   await waitFor("[data-testid='conversion-direct-path']");
-  const directSuggestions = await browser.execute(() =>
-    [...document.querySelectorAll("[data-testid='conversion-direct-path-suggestions'] option")]
-      .map(option => ({ label: option.textContent, path: option.value })));
-  assert.deepEqual(directSuggestions, [
-    { label: "Synthetic downloads", path: "/storage/emulated/0/Download" },
-    { label: "Synthetic documents", path: "/storage/emulated/0/Documents" },
-  ]);
-  await browser.$("[data-testid='conversion-direct-path']").setValue(directSuggestions[0].path);
+  await click("[data-testid='conversion-direct-browse']");
+  await waitFor("[data-testid='direct-path-picker']");
+  const rootFolders = await browser.execute(() =>
+    [...document.querySelectorAll("[data-testid='direct-path-folder']")]
+      .map(button => button.textContent?.trim()));
+  assert.deepEqual([...rootFolders].sort(), ["DCIM", "Documents", "Download"]);
+  await browser.execute(() => {
+    const button = [...document.querySelectorAll("[data-testid='direct-path-folder']")]
+      .find(element => element.textContent?.trim() === "Download");
+    if (!button) throw new Error("Download folder is unavailable.");
+    button.click();
+  });
+  await browser.waitUntil(async () =>
+    (await browser.$("[data-testid='direct-path-current']").getText()) === "/storage/emulated/0/Download",
+  { timeout: 15_000, timeoutMsg: "The direct-path picker did not open Download." });
+  assert.match(await browser.$("[data-testid='direct-path-picker']").getText(), /Syncpeer/);
+  await clickText("Up");
+  await browser.waitUntil(async () =>
+    (await browser.$("[data-testid='direct-path-current']").getText()) === "/storage/emulated/0",
+  { timeout: 15_000, timeoutMsg: "The direct-path picker did not navigate up." });
+  await browser.execute(() => {
+    const button = [...document.querySelectorAll("[data-testid='direct-path-folder']")]
+      .find(element => element.textContent?.trim() === "Download");
+    if (!button) throw new Error("Download folder is unavailable after navigating up.");
+    button.click();
+  });
+  await browser.waitUntil(async () =>
+    (await browser.$("[data-testid='direct-path-current']").getText()) === "/storage/emulated/0/Download",
+  { timeout: 15_000, timeoutMsg: "The direct-path picker did not reopen Download." });
+  await click("[data-testid='direct-path-use']");
+  await browser.waitUntil(async () =>
+    (await browser.$("[data-testid='conversion-direct-path']").getValue()) === "/storage/emulated/0/Download",
+  { timeout: 15_000, timeoutMsg: "The selected directory was not written to the path field." });
+  assert.equal(await browser.$("[data-testid='direct-path-picker']").isExisting(), false);
   await browser.execute(() => { delete document.body.dataset.forgotRoot; });
   await click("[data-testid='conversion-direct-preview']");
   await waitFor("[data-testid='folder-conversion-preview']");

@@ -4536,6 +4536,23 @@ async fn syncpeer_android_register_native_direct_folder(
     }
 }
 
+#[tauri::command]
+async fn syncpeer_android_list_directories(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app.syncpeer_android().list_directories(&path)
+            .map_err(|error| format!("Could not read the folder: {error}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+        Err("Android-only command.".to_string())
+    }
+}
+
 // The UI passes `rootId`; keep the camelCase argument contract explicit instead
 // of relying on the framework default so the plugin store is actually forgotten.
 #[tauri::command(rename_all = "camelCase")]
@@ -5412,6 +5429,7 @@ pub fn run() {
             syncpeer_android_has_all_files_access,
             syncpeer_android_request_all_files_access,
             syncpeer_android_register_native_direct_folder,
+            syncpeer_android_list_directories,
             syncpeer_android_forget_native_folder,
             syncpeer_android_list_persisted_saf_uris,
             syncpeer_android_list_contacts,

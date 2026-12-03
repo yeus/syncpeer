@@ -43,6 +43,26 @@
   let allFilesAccess = $state(false);
   let caseWarning = $state(false);
   let calls = $state<Record<string, unknown>[]>([]);
+  const directDirectoryTree: Record<string, string[]> = {
+    "/storage/emulated/0": ["Download", "Documents", "DCIM"],
+    "/storage/emulated/0/Download": ["Syncpeer"],
+    "/storage/emulated/0/Download/Syncpeer": [],
+    "/storage/emulated/0/Documents": [],
+    "/storage/emulated/0/DCIM": ["Camera"],
+    "/storage/emulated/0/DCIM/Camera": [],
+  };
+  function listDirectories(path?: string) {
+    const current = path?.trim() || "/storage/emulated/0";
+    record({ operation: "listDirectories", path: current });
+    const names = directDirectoryTree[current];
+    if (!names) throw new Error("Selected folder is unavailable.");
+    return {
+      path: current,
+      parent: current === "/storage/emulated/0" ? null : current.slice(0, current.lastIndexOf("/")),
+      directories: [...names].sort((left, right) => left.localeCompare(right))
+        .map(name => ({ name, path: `${current}/${name}` })),
+    };
+  }
   let profile = $state({ ...defaultProfileSettings(), folders: {
     photos: { ...defaultFolderSettings(), ignorePatterns: ["photos-only"] },
     documents: { ...defaultFolderSettings(), ignorePatterns: ["documents-only"] },
@@ -167,10 +187,7 @@
         record({ operation: "registerDirectFolder", path });
         return "synthetic-direct-root";
       },
-      suggestions: [
-        { label: "Synthetic downloads", path: "/storage/emulated/0/Download" },
-        { label: "Synthetic documents", path: "/storage/emulated/0/Documents" },
-      ],
+      list: listDirectories,
     }}
     forgetNativeFolder={async nativeRootId => {
       document.body.dataset.forgotRoot = nativeRootId;

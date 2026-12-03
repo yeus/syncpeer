@@ -404,6 +404,13 @@ impl<R: Runtime> SyncpeerAndroid<R> {
       .ok_or_else(|| crate::Error::InvalidResponse("missing root id from registerNativeDirectFolder".into()))
   }
 
+  pub fn list_directories(&self, path: &str) -> crate::Result<serde_json::Value> {
+    self
+      .0
+      .run_mobile_plugin("listDirectories", json!({ "path": path }))
+      .map_err(Into::into)
+  }
+
   pub fn forget_native_folder(&self, root_id: &str) -> crate::Result<()> {
     self
       .0

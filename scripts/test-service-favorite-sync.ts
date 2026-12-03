@@ -87,8 +87,8 @@ function fakeRemote(files: Map<string, { bytes: Uint8Array; modifiedMs: number }
 
 async function createFixture(favorites: Array<{ path: string; name: string; kind: "file" | "folder" }> = [
   { path: "notes.txt", name: "notes.txt", kind: "file" },
-]) {
-  const { openStorage } = memoryDocumentStorage();
+], storage: { storageBackend: "native"; nativeRootId: string } | Record<string, never> = {}) {
+  const { openStorage, roots } = memoryDocumentStorage();
   let remembered: string | null = null;
   const options = { profileId: "favorite-fixture", deviceCounterId: "42", openStorage,
     profile: await openStorage("profile"), randomBytes, availableBytes: async () => 1024 * 1024 * 1024,
@@ -97,14 +97,14 @@ async function createFixture(favorites: Array<{ path: string; name: string; kind
   const documents = createDocumentFilesystem(options);
   await documents.initialize();
   await documents.createVault("synthetic-master-password", true);
-  await documents.register({ id: "folder", label: "Folder", password: "synthetic-folder-password" });
+  await documents.register({ id: "folder", label: "Folder", password: "synthetic-folder-password", ...storage });
   await documents.attachDownloads("folder");
   const settings = await documents.profileSettings();
   settings.folders.folder = { exclusions: [], ignorePatterns: [], paused: false,
     favorites: favorites.map(favorite => ({ key: `${favorite.kind}:folder:${favorite.path}`,
       folderId: "folder", ...favorite })) };
   await documents.saveProfileSettings(settings);
-  return { documents, options, openStorage, folderId: decodeDocumentId((await documents.list("syncpeer-root"))[0].id).folderId };
+  return { documents, options, openStorage, roots, folderId: decodeDocumentId((await documents.list("syncpeer-root"))[0].id).folderId };
 }
 
 async function cacheRemoteFile(documents: Awaited<ReturnType<typeof createFixture>>["documents"],
@@ -759,6 +759,34 @@ test("publishes Save As outside favorites without downloading unrelated peer fil
   const next = await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 3000 });
   assert.deepEqual(next.results, []);
   assert.equal(requests.uploads.length, 1);
+  await documents.close();
+});
+
+test("whole-folder sync mode downloads every peer file without any favorite", async () => {
+  const { documents, folderId } = await createFixture([]);
+  const settings = await documents.profileSettings();
+  settings.folders.folder = { ...settings.folders.folder, sync: "whole-folder" };
+  await documents.saveProfileSettings(settings);
+  const content = encoder.encode("peer");
+  const { remote } = fakeRemote(new Map([["remote-only.txt", { bytes: content, modifiedMs: 10 }]]));
+  const { results } = await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 1000 });
+  assert.deepEqual(results, [{ folderId: "folder", path: "remote-only.txt", result: "downloaded" }]);
+  const reader = await documents.open(encodeDocumentId(folderId, "remote-only.txt"), "r");
+  assert.deepEqual(await documents.read(reader, 0, content.length), content);
+  await documents.release(reader);
+  assert.deepEqual((await documents.profileSettings()).folders.folder.favorites, [],
+    "Whole-folder sync is not recorded as a favorite");
+  await documents.close();
+});
+
+test("a real local directory mirrors peer files without a favorite or sync setting", async () => {
+  const { documents, roots } = await createFixture([], { storageBackend: "native", nativeRootId: "folder-directory" });
+  const content = encoder.encode("peer");
+  const { remote } = fakeRemote(new Map([["remote-only.txt", { bytes: content, modifiedMs: 10 }]]));
+  const { results } = await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 1000 });
+  assert.deepEqual(results, [{ folderId: "folder", path: "remote-only.txt", result: "downloaded" }]);
+  assert.deepEqual(roots.get("folder-directory")?.files.get("remote-only.txt")?.bytes, content,
+    "The peer file lands in the real directory");
   await documents.close();
 });
 

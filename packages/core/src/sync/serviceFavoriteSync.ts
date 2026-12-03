@@ -11,7 +11,7 @@ import { favoriteRetryDelayMs, type FavoriteRename,
 import { applyFavoriteRename, planFavoriteCandidates, planFavoriteRename,
   planFavoriteRenames, planFavoriteSync, type FavoriteCandidate,
   type FavoriteRemoteVersion } from "./favoriteSyncPlan.js";
-import { classifyFavoritePath, collectFavoriteFiles, type FavoriteExclusion } from "../ui/favoriteSelection.js";
+import { classifyFavoritePath, collectFavoriteFiles, folderSyncSelection, type FavoriteExclusion } from "../ui/favoriteSelection.js";
 import type { FileEntry } from "../core/model/remoteFs.js";
 import { writeDocumentDownload } from "./documentDownloadWrites.js";
 import { defaultFolderSettings } from "./profileSettings.js";
@@ -551,7 +551,7 @@ const syncFolderFavorites = async (args: {
     context.cached = new Map(cached.map(file => [file.path, file]));
   }
   const current = (await documents.profileSettings()).folders[folder.id];
-  const activeFavorites = current?.favorites ?? favorites;
+  const activeFavorites = current ? folderSyncSelection(folder.id, current, folder.storageBackend) : favorites;
   const activeExclusions = current?.exclusions ?? exclusions;
   const activePatterns = current?.ignorePatterns ?? patterns;
   report?.("listing");
@@ -582,8 +582,7 @@ const syncFolderFavorites = async (args: {
   // not a request to favorite or download all remote contents. All downloaded
   // documents have an authenticated baseline; version changes identify edits.
   const selected = new Set(candidates.map(candidate => candidate.path));
-  const rootSelection: FavoriteRecord[] = [{ folderId: folder.id, path: "", name: folder.label,
-    key: favoriteKey(folder.id, "", "folder"), kind: "folder" }];
+  const rootSelection = folderSyncSelection(folder.id, { favorites: [], sync: "whole-folder" }, folder.storageBackend);
   for (const file of cached) {
     if (selected.has(file.path) || isInternalReplicaPath(file.path) ||
         (file.syncBaseline && file.syncBaseline.versionKey === file.localVersionKey && !file.syncBaseline.localDeletion)) continue;
@@ -649,7 +648,7 @@ export async function syncServiceFileFavorites(
   for (const [index, [folderId, folderSettings]] of targets.entries()) {
     if (options.shouldYield?.()) return { yielded: true, results };
     const folder = registered.get(folderId)!;
-    const favorites = folderSettings.favorites;
+    const favorites = folderSyncSelection(folderId, folderSettings, folder.storageBackend);
     const folderOrdinal = index + 1, folderCount = targets.length;
     const emit = (stage: FavoriteSyncProgress["stage"], itemOrdinal?: number, itemCount?: number,
       transferredBytes?: number, totalBytes?: number) =>

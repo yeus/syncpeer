@@ -362,7 +362,8 @@ test("profile settings are encrypted, validated, and default to staggered versio
   assert.equal(defaults.profile.versioning, "staggered");
   assert.equal(defaults.profile.cache.percent, 5);
   const settings = structuredClone(defaults);
-  settings.folders.photos = { favorites: [{ key: "folder:photos:", folderId: "photos", path: "", name: "Photos", kind: "folder" }],
+  settings.folders.photos = { favorites: [{ key: "folder:photos:album", folderId: "photos", path: "album", name: "album", kind: "folder" }],
+    sync: "whole-folder",
     exclusions: [{ folderId: "photos", path: "node_modules", kind: "folder" }],
     ignorePatterns: ["node_modules/"], paused: false };
   await vault.saveProfileSettings(settings);

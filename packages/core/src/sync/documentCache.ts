@@ -128,7 +128,8 @@ class DocumentCache {
       return [folderId, { ...current, favorites: favorites.filter(item => item.folderId === folderId) }];
     }));
     await this.saveProfileSettings(settings);
-    return favorites.sort((left, right) => left.name.localeCompare(right.name));
+    // Saving normalizes the selection (a root favorite becomes the sync mode); report what was stored.
+    return this.listFavorites();
   }
 
   private async listMigratedFavorites() {

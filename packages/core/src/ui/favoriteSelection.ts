@@ -1,5 +1,5 @@
 import ignore from "ignore";
-import { normalizePath } from "./helpers.js";
+import { favoriteKey, normalizePath } from "./helpers.js";
 import type { FavoriteRecord } from "./browserClient.js";
 import type { FileEntry } from "../core/model/remoteFs.js";
 
@@ -66,6 +66,20 @@ export function classifyFavoritePath(
     matchingPattern(patterns, normalizePath(favorite.path), favorite.kind) !== undefined;
   return favoriteOverridesPattern ? { status: "favorite" } :
     { status: "ignored", reason: "pattern", rule: pattern };
+}
+
+/** The selection the sync engine mirrors for one folder on this device.
+ * A real local directory always mirrors the whole folder; pause is its off-switch.
+ * Explicit favorites stay in the selection so they keep overriding deeper exclusions.
+ */
+export function folderSyncSelection(
+  folderId: string,
+  settings: { favorites: readonly FavoriteRecord[]; sync?: "whole-folder" },
+  storageBackend: "virtual" | "native" | undefined,
+): FavoriteRecord[] {
+  if (settings.sync !== "whole-folder" && storageBackend !== "native") return [...settings.favorites];
+  return [{ folderId, path: "", name: "", key: favoriteKey(folderId, "", "folder"), kind: "folder" },
+    ...settings.favorites];
 }
 
 export async function collectFavoriteFiles(options: {

@@ -121,6 +121,7 @@ export type { FileEntrySortMode } from "./ui/fileEntries.js";
 export {
   DEFAULT_FAVORITE_IGNORE_PATTERNS,
   classifyFavoritePath,
+  folderSyncSelection,
   collectFavoriteFiles,
 } from "./ui/favoriteSelection.js";
 export type { DocumentVersionRecord } from "./ui/browserClient.js";

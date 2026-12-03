@@ -4,6 +4,7 @@ import {
   DEFAULT_FAVORITE_IGNORE_PATTERNS,
   classifyFavoritePath,
   collectFavoriteFiles,
+  folderSyncSelection,
   cacheQuotaBytes,
   defaultProfileSettings,
   planCacheEvictions,
@@ -97,4 +98,20 @@ test("adaptive cache quota is bounded and LRU eviction never selects protected c
     { key: "old", sizeBytes: 5, lastAccessedMs: 2, protected: false },
     { key: "new", sizeBytes: 5, lastAccessedMs: 3, protected: false },
   ], 13), ["old"]);
+});
+
+test("sync selection follows the explicit folder sync mode, not root favorites", () => {
+  const inner = folder("album");
+  assert.deepEqual(folderSyncSelection("photos", { favorites: [inner] }, "virtual"), [inner],
+    "Selected-items mode syncs only the favorites");
+  const whole = folderSyncSelection("photos", { favorites: [inner], sync: "whole-folder" }, "virtual");
+  assert.equal(classifyFavoritePath({ folderId: "photos", path: "elsewhere/new.jpg", kind: "file" },
+    whole, []).status, "favorite", "Whole-folder mode selects every path");
+  assert.ok(whole.includes(inner), "Explicit favorites keep overriding deeper exclusions");
+  const native = folderSyncSelection("photos", { favorites: [] }, "native");
+  assert.equal(classifyFavoritePath({ folderId: "photos", path: "any/file.txt", kind: "file" },
+    native, []).status, "favorite", "A real local directory always mirrors the whole folder");
+  assert.equal(classifyFavoritePath({ folderId: "photos", path: "raw/x.dng", kind: "file" }, whole,
+    [{ folderId: "photos", path: "raw", kind: "folder" }]).status, "ignored",
+    "Exclusions still apply in whole-folder mode");
 });

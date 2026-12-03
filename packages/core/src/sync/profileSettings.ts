@@ -2,12 +2,15 @@ import { DEFAULT_FAVORITE_IGNORE_PATTERNS, type FavoriteExclusion } from "../ui/
 import type { FavoriteRecord } from "../ui/browserClient.js";
 import type { FolderVersioningMode } from "./folderSync.js";
 import { settingsText } from "./settingsValidation.js";
+import { normalizePath } from "../ui/helpers.js";
 
 export interface SyncpeerFolderSettings {
   favorites: FavoriteRecord[];
   exclusions: FavoriteExclusion[];
   ignorePatterns: string[];
   paused: boolean;
+  /** This device mirrors the whole folder; absent syncs only the favorites. */
+  sync?: "whole-folder";
   /** Per-folder network override; absent inherits the profile value. */
   allowMetered?: boolean;
   /** Per-folder power override; absent inherits the profile value. */
@@ -67,16 +70,27 @@ const normalizeFavorite = (folderId: string, value: unknown): FavoriteRecord => 
     name: settingsText(item.name, "favorite name"), kind: item.kind };
 };
 
+/** Before the explicit sync mode, a favorited folder root meant "mirror the whole folder". */
+export const migrateRootFavorite = (favorites: FavoriteRecord[], sync: "whole-folder" | undefined) => {
+  const isRoot = (item: FavoriteRecord) => item.kind === "folder" && normalizePath(item.path) === "";
+  return favorites.some(isRoot)
+    ? { favorites: favorites.filter(item => !isRoot(item)), sync: "whole-folder" as const }
+    : { favorites, sync };
+};
+
 const normalizeFolder = (folderId: string, value: unknown): SyncpeerFolderSettings => {
   const folder = value as Partial<SyncpeerFolderSettings>;
   if (!folder || typeof folder !== "object" || !Array.isArray(folder.favorites) || !Array.isArray(folder.exclusions) ||
     !Array.isArray(folder.ignorePatterns) || typeof folder.paused !== "boolean" ||
     (folder.allowMetered !== undefined && typeof folder.allowMetered !== "boolean") ||
     (folder.requireCharging !== undefined && typeof folder.requireCharging !== "boolean") ||
+    (folder.sync !== undefined && folder.sync !== "whole-folder") ||
     folder.favorites.length > 10000 ||
     folder.exclusions.length > 10000 || folder.ignorePatterns.length > 1000) throw new Error("Invalid folder settings.");
+  const selection = migrateRootFavorite(folder.favorites.map(item => normalizeFavorite(folderId, item)), folder.sync);
   return {
-    favorites: folder.favorites.map(item => normalizeFavorite(folderId, item)),
+    favorites: selection.favorites,
+    ...(selection.sync ? { sync: selection.sync } : {}),
     exclusions: folder.exclusions.map(value => {
       const item = value as Partial<FavoriteExclusion>;
       if (!item || typeof item !== "object" || (item.kind !== "file" && item.kind !== "folder")) throw new Error("Invalid favorite exclusion.");
@@ -127,7 +141,7 @@ export function normalizeProfileSettings(value: unknown): SyncpeerProfileSetting
     autoMount: profile.autoMount, keepSyncingInBackground: profile.keepSyncingInBackground === true }, folders, devices };
 }
 
-/** Missing local keys inherit global settings; favorites and exclusions belong to each device. */
+/** Missing local keys inherit global settings; favorites, exclusions and sync mode belong to each device. */
 export function resolveDeviceProfileSettings(global: SyncpeerProfileSettings,
   local: DeviceProfileOverrides): SyncpeerProfileSettings {
   const baseline = normalizeProfileSettings(global);
@@ -136,7 +150,7 @@ export function resolveDeviceProfileSettings(global: SyncpeerProfileSettings,
   ])].map(id => {
     const shared = baseline.folders[id] ?? defaultFolderSettings();
     const device = local.folders?.[id];
-    return [id, { ...shared, ...device,
+    return [id, { ...shared, ...device, sync: device?.sync,
       favorites: device?.favorites ?? [], exclusions: device?.exclusions ?? [] }];
   }));
   return normalizeProfileSettings({ ...baseline,

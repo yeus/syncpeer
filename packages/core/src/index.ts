@@ -5,6 +5,7 @@ export type { ReplicaState } from "./sync/replicaControl.js";
 export {
   DEFAULT_FAVORITE_IGNORE_PATTERNS,
   classifyFavoritePath,
+  folderSyncSelection,
   collectFavoriteFiles,
 } from "./ui/favoriteSelection.js";
 export type {

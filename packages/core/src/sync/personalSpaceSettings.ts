@@ -6,10 +6,13 @@ import { verifySpaceDeviceMembership, type SpaceDeviceMembershipTrust } from "./
 import { resolvePersonalSpaceChanges, verifyPersonalSpaceChange,
   type PersonalSpaceChange } from "./personalSpaceChanges.js";
 import { settingsInteger, settingsText } from "./settingsValidation.js";
+import { migrateRootFavorite } from "./profileSettings.js";
 
 export interface DeviceFolderSelection {
   favorites: FavoriteRecord[];
   exclusions: FavoriteExclusion[];
+  /** This device mirrors the whole folder; absent syncs only the favorites. */
+  sync?: "whole-folder";
 }
 
 export interface SharedFolderSettings {
@@ -90,12 +93,15 @@ const normalizeFolder = (folderId: string, value: unknown): SharedFolderSettings
   const devices = Object.fromEntries(Object.entries(folder.devices).map(([deviceId, value]) => {
     const selection = value as Partial<DeviceFolderSelection>;
     if (!selection || typeof selection !== "object" || !Array.isArray(selection.favorites) ||
-      !Array.isArray(selection.exclusions) || selection.favorites.length > 10000 || selection.exclusions.length > 10000) {
+      !Array.isArray(selection.exclusions) || selection.favorites.length > 10000 || selection.exclusions.length > 10000 ||
+      (selection.sync !== undefined && selection.sync !== "whole-folder")) {
       throw new Error("Invalid shared device folder selection.");
     }
+    const migrated = migrateRootFavorite(selection.favorites.map(item => normalizeFavorite(folderId, item)), selection.sync);
     return [settingsText(deviceId, "shared settings device identity"), {
-      favorites: selection.favorites.map(item => normalizeFavorite(folderId, item)),
+      favorites: migrated.favorites,
       exclusions: selection.exclusions.map(item => normalizeExclusion(folderId, item)),
+      ...(migrated.sync ? { sync: migrated.sync } : {}),
     }];
   }));
   let credential: SharedFolderSettings["credential"];

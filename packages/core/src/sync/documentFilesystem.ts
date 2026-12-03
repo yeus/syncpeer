@@ -29,7 +29,7 @@ import { cachedFileKey, sameDeviceId } from "../ui/helpers.js";
 import { deleteDocumentBaseline, loadDocumentBaseline, saveDocumentBaseline } from "./documentBaseline.js";
 import { clearFavoriteRenames, loadFavoriteSyncState, recordFavoriteRename,
   removeFavoriteSyncEntry, saveFavoriteSyncEntries, type FavoriteSyncEntry } from "./documentFavoriteState.js";
-import { classifyFavoritePath } from "../ui/favoriteSelection.js";
+import { classifyFavoritePath, folderSyncSelection } from "../ui/favoriteSelection.js";
 import { defaultFolderSettings, type SyncpeerProfileSettings } from "./profileSettings.js";
 import { cacheQuotaBytes, planCacheEvictions } from "./profileSettings.js";
 import { planVersionRemovals } from "./folderSync.js";
@@ -488,7 +488,8 @@ const createArchiveVersion = (
   const settings = await effectiveProfileSettings(runtime);
   const folderSettings = settings.folders[folder.id] ?? defaultFolderSettings();
   const selection = classifyFavoritePath({ folderId: folder.id, path: originalPath, kind: "file" },
-    folderSettings.favorites, folderSettings.exclusions, folderSettings.ignorePatterns);
+    folderSyncSelection(folder.id, folderSettings, folder.storageBackend),
+    folderSettings.exclusions, folderSettings.ignorePatterns);
   if (selection.status !== "favorite" || settings.profile.versioning === "disabled") return;
   if (!await bytes.stat(".stversions")) await bytes.makeDirectory(".stversions");
   const versionRoot = ".stversions/" + await createVersionId(runtime);
@@ -1275,7 +1276,7 @@ const updateCacheFreshnessAction = async (runtime: DocumentRuntime, folderId: st
     const local = files.get(remote.path);
     if (!local) continue;
     const selected = classifyFavoritePath({ folderId, path: remote.path, kind: "file" },
-      settings.favorites, settings.exclusions, settings.ignorePatterns);
+      folderSyncSelection(folderId, settings, folder.storageBackend), settings.exclusions, settings.ignorePatterns);
     if (selected.status === "favorite" || !isCleanCachedRecord(local)) {
       changes.set(remote.path, false);
       continue;
@@ -2122,7 +2123,8 @@ const collectCacheCandidates = async (
     if (info.deleted || info.invalid || Number(info.type ?? 0) !== 0 || isInternalReplicaPath(info.name)) continue;
     const baseline = await loadDocumentBaseline(bytes, key, info.name);
     const selected = classifyFavoritePath({ folderId: folder.id, path: info.name, kind: "file" },
-      folderSettings.favorites, folderSettings.exclusions, folderSettings.ignorePatterns);
+      folderSyncSelection(folder.id, folderSettings, folder.storageBackend),
+      folderSettings.exclusions, folderSettings.ignorePatterns);
     const sameSize = baseline !== undefined && baseline.sizeBytes === Number(info.size ?? 0);
     const unchanged = sameSize && !baseline!.localDeletion && (baseline!.versionKey !== undefined
       ? baseline!.versionKey === versionVectorKey(info.version ?? {})
@@ -2496,7 +2498,7 @@ const effectiveProfileSettings = async (runtime: DocumentRuntime): Promise<Syncp
     const local = base.folders[id] ?? defaultFolderSettings();
     const selection = result.settings!.folders[id]?.devices[membership.localDeviceId!];
     return [id, { ...local, favorites: selection?.favorites ?? local.favorites,
-      exclusions: selection?.exclusions ?? local.exclusions }];
+      exclusions: selection?.exclusions ?? local.exclusions, sync: selection ? selection.sync : local.sync }];
   }));
   return { ...base, folders };
 };
@@ -2512,8 +2514,9 @@ const saveEffectiveProfileSettings = async (runtime: DocumentRuntime, next: Sync
     for (const id of new Set([...Object.keys(previous.folders), ...Object.keys(next.folders)])) {
       const old = previous.folders[id] ?? defaultFolderSettings();
       const current = next.folders[id] ?? defaultFolderSettings();
-      const oldSelection = { favorites: old.favorites, exclusions: old.exclusions };
-      const selection = { favorites: current.favorites, exclusions: current.exclusions };
+      const oldSelection = { favorites: old.favorites, exclusions: old.exclusions, ...(old.sync ? { sync: old.sync } : {}) };
+      const selection = { favorites: current.favorites, exclusions: current.exclusions,
+        ...(current.sync ? { sync: current.sync } : {}) };
       if (JSON.stringify(selection) === JSON.stringify(oldSelection)) continue;
       const context = await sharedSettingsContext(runtime, true);
       if (context.result.conflicts.length) throw new Error("Resolve shared-settings conflicts before changing favorites.");
@@ -2668,9 +2671,11 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
       const shared = context?.result.settings;
       const owned = context && settingsFolderDevices(context.membership.devices)
         .some(id => sameDeviceId(id, remoteDeviceId));
-      const selected = new Set(Object.entries(settings.folders)
-        .filter(([, folder]) => !folder.paused &&
-          folder.favorites.some(favorite => favorite.kind === "folder" && favorite.path === ""))
+      const selected = new Set(registry.getState()
+        .map(folder => [folder.id, folder.storageBackend,
+          settings.folders[folder.id] ?? defaultFolderSettings()] as const)
+        .filter(([folderId, storageBackend, folder]) => !folder.paused &&
+          folderSyncSelection(folderId, folder, storageBackend).some(favorite => favorite.kind === "folder" && favorite.path === ""))
         .filter(([folderId]) => !context || shared && resolveFolderShareDevices(
           shared.folders[folderId]?.shareTargets ?? [{ kind: "personal-space" }],
           context.membership.devices).some(id => sameDeviceId(id, remoteDeviceId)))

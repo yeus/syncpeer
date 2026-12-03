@@ -77,3 +77,13 @@ test("the shared session uses the permissive union of active folders", () => {
     { allowMetered: false, requireCharging: false },
     "Without folders the profile policy applies");
 });
+
+test("folder sync mode is validated and migrates legacy root favorites", () => {
+  const root = { key: "folder:photos:", folderId: "photos", path: "", name: "Photos", kind: "folder" as const };
+  const migrated = normalizeProfileSettings({ ...defaultProfileSettings(),
+    folders: { photos: { ...defaultFolderSettings(), favorites: [root] } } });
+  assert.equal(migrated.folders.photos.sync, "whole-folder");
+  assert.deepEqual(migrated.folders.photos.favorites, []);
+  assert.throws(() => normalizeProfileSettings({ ...defaultProfileSettings(),
+    folders: { photos: { ...defaultFolderSettings(), sync: "everything" } } }), /Invalid folder settings/);
+});

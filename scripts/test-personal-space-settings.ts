@@ -96,7 +96,10 @@ test("favorite and exclusion selections are isolated per owned device", () => {
     favorites: [], exclusions: [{ folderId: "photos", path: "private", kind: "folder" }],
   });
   assert.deepEqual(original.folders, {});
-  assert.equal(laptop.folders.photos.devices.phone.favorites[0]?.path, "");
+  assert.equal(laptop.folders.photos.devices.phone.sync, "whole-folder",
+    "A legacy root favorite is read as this device's whole-folder sync mode");
+  assert.equal(laptop.folders.photos.devices.phone.favorites.length, 0);
+  assert.equal(laptop.folders.photos.devices.laptop.sync, undefined);
   assert.equal(laptop.folders.photos.devices.laptop.exclusions[0]?.path, "private");
   assert.equal(laptop.folders.photos.retentionRevision, 1,
     "favorite changes must not invalidate complete-copy evidence");

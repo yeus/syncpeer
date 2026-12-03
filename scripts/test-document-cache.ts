@@ -207,7 +207,8 @@ test("discovery retains empty roots across peers and only downloads enter the lo
       { photos: "synthetic-remote-password" }),
     cache.platformAdapter.cacheFile!("photos", "image.bin", "image.bin", Uint8Array.of(1)),
   ]);
-  assert.deepEqual(await cache.platformAdapter.listFavorites!(), [legacyFavorite]);
+  assert.deepEqual(await cache.platformAdapter.listFavorites!(), [],
+    "A legacy root favorite migrates to the whole-folder sync mode, not a bookmark");
   const sharedFolders = await cache.platformAdapter.sessionSharedFolders!("OWNER");
   const settingsFolderId = sharedFolders[0].id;
   assert.match(settingsFolderId, /^[a-f0-9]{32}$/);
@@ -224,9 +225,8 @@ test("discovery retains empty roots across peers and only downloads enter the lo
   assert.deepEqual((await cache.platformAdapter.sessionSharedFolders!("OWNER"))
     .map(folder => folder.id), [settingsFolderId, "photos"],
   "The hidden settings folder and whole-folder favorites are advertised as replicas");
-  assert.deepEqual(await cache.platformAdapter.listFavorites!(), [legacyFavorite]);
   assert.deepEqual(legacyFavorites, [], "Legacy plaintext favorite settings are removed after encrypted migration");
-  const favorite = legacyFavorite;
+  const favorite = { ...legacyFavorite, key: "folder:photos:album", path: "album", name: "album" };
   assert.deepEqual(await cache.platformAdapter.upsertFavorite!(favorite), [favorite]);
   assert.deepEqual(await cache.platformAdapter.listFavorites!(), [favorite]);
   const settings = await cache.platformAdapter.loadProfileSettings!();

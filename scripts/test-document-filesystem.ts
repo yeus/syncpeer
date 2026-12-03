@@ -1095,12 +1095,14 @@ test("an existing vault keeps local favorites until its device writes a shared s
       save: async () => {}, remove: async () => {} } });
   await documents.initialize();
   await documents.unlock("synthetic-master-password");
-  assert.deepEqual((await documents.profileSettings()).folders.photos.favorites, [favorite]);
+  const legacy = (await documents.profileSettings()).folders.photos;
+  assert.deepEqual(legacy.favorites, [], "A legacy root favorite is no longer a bookmark");
+  assert.equal(legacy.sync, "whole-folder", "A legacy root favorite becomes the whole-folder sync mode");
   const deviceId = (await documents.ownedDevices()).localDeviceId!;
   await documents.savePersonalSpaceSetting(["folders", "photos", "devices", deviceId],
     { favorites: [], exclusions: [] });
-  assert.deepEqual((await documents.profileSettings()).folders.photos.favorites, [],
-    "An explicit shared empty selection must still replace the legacy favorite");
+  assert.equal((await documents.profileSettings()).folders.photos.sync, undefined,
+    "An explicit shared selection without sync must still replace the legacy whole-folder choice");
   await documents.close();
 });
 

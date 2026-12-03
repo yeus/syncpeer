@@ -239,7 +239,8 @@ function registerDocument({ documents, command, text }: DocumentCommandContext) 
   const native = command.storageBackend === "native";
   return documents.register({ id: text("id"), label: text("label"),
     ...(command.password === undefined ? {} : { password: text("password") }),
-    ...(native ? { storageBackend: "native" as const, nativeRootId: text("nativeRootId") } : {}),
+    ...(native ? { storageBackend: "native" as const, nativeRootId: text("nativeRootId") }
+      : command.storageBackend === "virtual" ? { storageBackend: "virtual" as const } : {}),
     ...(native && command.confirmInitialMerge === true ? { confirmInitialMerge: true } : {}),
     ...(command.browseOnly === true ? { browseOnly: true } : {}),
     ...(command.createdLocally === true ? { createdLocally: true } : {}) });

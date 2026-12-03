@@ -26,3 +26,12 @@ internal fun treeDocumentId(documentId: String, directory: Boolean): String? {
   val parent = path.substringBeforeLast('/', "")
   return scope + folderId + "/" + if (parent.isEmpty()) "" else "$parent/"
 }
+
+/** Path inside its shared folder for a document ID; null for virtual roots and malformed IDs. */
+internal fun documentFolderRelativePath(documentId: String): String? {
+  val body = documentId.removePrefix(LOCAL_SCOPE_PREFIX)
+  if (body == ROOT_DOCUMENT_ID || body == LOCAL_ROOT_DOCUMENT_ID) return null
+  val separator = body.indexOf('/')
+  if (separator <= 0) return null
+  return body.substring(separator + 1).trimEnd('/')
+}

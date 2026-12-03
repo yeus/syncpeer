@@ -98,6 +98,20 @@ private val documentFailureTexts = mapOf(
   "too-many-open" to "Too many Syncpeer documents are open. Close some and try again.",
   "permission" to "Syncpeer cannot access this folder. Check its permissions.",
   "storage-request" to DOCUMENT_RUNTIME_RESTARTING_MESSAGE,
+  "folder-unavailable" to "Syncpeer cannot find this folder. Reopen Syncpeer and try again.",
+  "open-documents" to "Close this folder's files that are open in other apps, then try again.",
+  "migration-missing" to "This folder has no finished storage switch to clean up.",
+  "migration-changed" to "This folder's storage changed since the switch; nothing was removed.",
+  "backend-migration-required" to
+    "This folder already uses different storage. Move it from its folder settings instead.",
+)
+
+/**
+ * Fixed categories the JS document isolate may report. Categories without user
+ * text are still journaled; those with text become the user-visible message.
+ */
+internal val documentRuntimeFailureCategories: Set<String> = documentFailureTexts.keys + setOf(
+  "protected-metadata-key", "keystore-key-missing", "local-profile-exists", "other",
 )
 
 /** Extract a bounded app-authored category from a fixed failure code. */

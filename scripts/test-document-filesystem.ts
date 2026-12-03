@@ -1144,6 +1144,13 @@ test("native folders keep plaintext content in the chosen directory and metadata
     assert.equal(new TextDecoder().decode(await documents.read(reopened, 0, bytes.length)), "native entry");
     await documents.release(reopened);
     assert.equal((await documents.status()).folders.find(folder => folder.id === "journal")?.storageBackend, "native");
+    assert.equal((await documents.cacheRegistrations()).folders.find(folder => folder.id === "journal")?.storageBackend,
+      "native", "The folder list learns about real local directories from the cheap registry read");
+    // "Open Local" shows the real directory, so directory metadata names its native root.
+    assert.equal((await documents.stat(rootId)).nativeRootId, "journal-directory");
+    assert.equal((await documents.stat(folderId)).nativeRootId, "journal-directory");
+    assert.equal((await documents.stat(fileId)).nativeRootId, undefined,
+      "Files keep opening through Syncpeer's provider");
 
     await assert.rejects(
       documents.register({ id: "journal", label: "Journal", storageBackend: "native", nativeRootId: "other-directory" }),
@@ -1273,6 +1280,8 @@ test("moving a folder to a local directory keeps identity, content and history",
     await documents.release(handle);
     const listingBefore = (await documents.providerList(rootId)).map(entry => entry.id);
     const privateStoreId = (await documents.status()).folders.find(folder => folder.id === "notes")!.storageId;
+    assert.equal((await documents.stat(rootId)).nativeRootId, undefined,
+      "Encrypted folders have no real directory to open");
 
     await documents.migrateFolderBackend("notes", { storageBackend: "native", nativeRootId: "notes-directory" });
 

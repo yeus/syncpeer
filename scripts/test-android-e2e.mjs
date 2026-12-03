@@ -1367,6 +1367,13 @@ const runPeerConversionSmoke = async () => {
     if (folder?.storageBackend !== "native") throw new Error("Conversion did not rebind the folder to native storage.");
     const record = await documentCommand(cdp, { operation: "folderMigrationStatus", id: targetFolderId });
     if (record?.phase !== "committed") throw new Error("Conversion did not commit the migration record.");
+    // Shared-folder reconnection names no storage backend; it must reopen the
+    // converted folder instead of refusing it as a backend change.
+    await documentCommand(cdp, { operation: "register", id: targetFolderId, label: targetFolderId });
+    if ((await documentCommand(cdp, { operation: "status" })).folders
+      .find(value => value.id === targetFolderId)?.storageBackend !== "native") {
+      throw new Error("Reconnecting the converted folder changed its storage binding.");
+    }
 
     const readTarget = name => runAdb(["shell", "cat", `${targetPath}/${name}`]).trim();
     if (readTarget(targetFileName) !== "local conflict") throw new Error("The local conflict original was replaced.");

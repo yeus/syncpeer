@@ -42,4 +42,12 @@ class DocumentTreeGrantTest {
     assertNull(treeDocumentId("local/", false))
     assertNull(treeDocumentId("local/", true))
   }
+
+  @Test fun folderRelativePathDropsScopeFolderAndTrailingSlash() {
+    assertEquals("", documentFolderRelativePath("folder/"))
+    assertEquals("Apps/Photos", documentFolderRelativePath("folder/Apps/Photos/"))
+    assertEquals("Apps", documentFolderRelativePath("local/folder/Apps"))
+    assertNull(documentFolderRelativePath("syncpeer-root"))
+    assertNull(documentFolderRelativePath("local/syncpeer-local-root"))
+  }
 }

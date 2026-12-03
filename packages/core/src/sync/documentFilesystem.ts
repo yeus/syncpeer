@@ -802,7 +802,7 @@ const countNativeFolderFiles = async (
 const registerFolderAction = async (
   runtime: DocumentRuntime,
   folder: { id: string; label: string; password?: string; createdLocally?: boolean;
-    storageBackend?: "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean },
+    storageBackend?: "virtual" | "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean },
   publishCredential = true,
 ) => {
   if (!runtime.registry) throw new Error("Folder storage is unavailable.");
@@ -828,8 +828,11 @@ const registerFolderAction = async (
   }
   if (runtime.registry.getState().some(value => value.id === folder.id)) {
     const current = runtime.registry.getState().find(value => value.id === folder.id)!;
-    if ((current.storageBackend === "native") !== (folder.storageBackend === "native") ||
-      folder.nativeRootId !== undefined && current.nativeRootId !== folder.nativeRootId) {
+    // The registry owns the storage binding. A reconnect that names no backend
+    // reopens the folder as it is; only an explicit different binding is refused.
+    if (folder.storageBackend !== undefined &&
+      ((current.storageBackend === "native") !== (folder.storageBackend === "native") ||
+        folder.nativeRootId !== undefined && current.nativeRootId !== folder.nativeRootId)) {
       throw new Error("Changing a folder's storage backend requires migration.");
     }
     await runtime.registry.open(folder.id);
@@ -1481,11 +1484,20 @@ const remoteStat = async (runtime: DocumentRuntime, folder: FolderRegistration, 
 };
 
 const statById = async (runtime: DocumentRuntime, id: string) => {
-  const root = (await runtime.configs.load()).find(folder => id === encodeDocumentId(folder.id, ""));
-  if (root) return toEntry(root, "", 0, true, 0, folderHasLocalContent(runtime, root));
   const { folderId, path } = decodeDocumentId(id);
   const folder = runtime.registry?.getState().find(value => value.id === folderId);
-  if (folder && path && !runtime.registry!.getReplica(folderId)) {
+  const entry = await statEntry(runtime, id, folder, path);
+  // A directory in a real local folder names its root so "Open Local" can show
+  // the user's directory instead of Syncpeer's provider view.
+  return entry.directory && folder?.storageBackend === "native" && folder.nativeRootId
+    ? { ...entry, nativeRootId: folder.nativeRootId } : entry;
+};
+
+const statEntry = async (runtime: DocumentRuntime, id: string, folder: FolderRegistration | undefined,
+  path: string) => {
+  const root = (await runtime.configs.load()).find(value => id === encodeDocumentId(value.id, ""));
+  if (root) return toEntry(root, "", 0, true, 0, folderHasLocalContent(runtime, root));
+  if (folder && path && !runtime.registry!.getReplica(folder.id)) {
     const remote = await remoteStat(runtime, folder, path);
     if (remote) return remote;
   }
@@ -2227,8 +2239,9 @@ const createLifecycleActions = (runtime: DocumentRuntime) => ({
   cacheRegistrations: () => runPublishedRead(runtime, async () => {
     const vault = runtime.vault.status();
     const folders = vault.phase !== "unlocked" ? [] : runtime.registry?.getState().map(
-      ({ id, label, storageId, downloads, browseOnly, createdLocally }) => ({
+      ({ id, label, storageId, downloads, browseOnly, createdLocally, storageBackend }) => ({
         id, label, storageId,
+        ...(storageBackend === "native" ? { storageBackend } : {}),
         ...(downloads ? { downloads: true } : {}),
         ...(browseOnly ? { browseOnly: true } : {}),
         ...(createdLocally ? { createdLocally: true } : {}),
@@ -2621,7 +2634,7 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
     runQueued(runtime, () => releaseLocalCopyAction(runtime, folderId, request)),
   localReleaseHistory: () => runQueued(runtime, () => runtime.vault.localReleaseHistory()),
   register: (folder: { id: string; label: string; password?: string; createdLocally?: boolean;
-    storageBackend?: "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean }) =>
+    storageBackend?: "virtual" | "native"; nativeRootId?: string; confirmInitialMerge?: boolean; browseOnly?: boolean }) =>
     runQueued(runtime, () => registerFolderAction(runtime, folder)),
   attachDownloads: (id: string) => runQueued(runtime, () => attachDownloadsAction(runtime, id)),
   nativeBulkLossPreview: (id: string) => runPublishedRead(runtime, () => nativeBulkLossPreviewAction(runtime, id)),

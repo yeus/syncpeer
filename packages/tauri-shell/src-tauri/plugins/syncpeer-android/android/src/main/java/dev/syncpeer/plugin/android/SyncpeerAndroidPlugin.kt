@@ -29,6 +29,7 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.os.Environment
 import android.provider.DocumentsContract
 import org.json.JSONObject
 import androidx.activity.result.ActivityResult
@@ -358,9 +359,17 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
           val intent = Intent(Intent.ACTION_VIEW).setDataAndType(document, mime)
             .addFlags(grantFlags)
           if (treeUri != null) intent.clipData = ClipData.newRawUri("Syncpeer folder", treeUri)
+          // A directory of a real local folder opens the user's own directory.
+          // Syncpeer's provider view stays the fallback when that cannot be shown.
+          val native = if (!directory || !metadata.has("nativeRootId")) null else
+            runCatching { nativeDirectoryIntent(metadata.getString("nativeRootId"), canonicalId) }.getOrNull()
           activity.runOnUiThread {
             try {
-              activity.startActivity(if (directory) intent else Intent.createChooser(intent, "Open with"))
+              if (native == null || runCatching { activity.startActivity(native) }.isFailure) {
+                if (native != null) DiagnosticLogJournal.recordNative(activity.applicationContext,
+                  "native.document.native_view_fallback", "warning", JSONObject())
+                activity.startActivity(if (directory) intent else Intent.createChooser(intent, "Open with"))
+              }
               invoke.resolve()
             }
             catch (_: Exception) { invoke.reject("No application can open this document.") }
@@ -1661,6 +1670,29 @@ class SyncpeerAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
     throw IllegalStateException("No visible calendar available on this device.")
+  }
+
+  /**
+   * View intent for the real directory behind a native folder, or null when it
+   * cannot be resolved. A direct folder has no SAF grant to pass on, so it relies
+   * on the receiving file manager's own shared-storage access.
+   */
+  private fun nativeDirectoryIntent(nativeRootId: String, canonicalId: String): Intent? {
+    val rootId = nativeRootId.removePrefix("native:")
+    val relativePath = documentFolderRelativePath(canonicalId) ?: return null
+    val direct = SafNativeRoots.directPath(activity, rootId)
+    if (direct != null) {
+      val documentId = directPathDocumentId(Environment.getExternalStorageDirectory(), direct, relativePath)
+        ?: return null
+      return Intent(Intent.ACTION_VIEW).setDataAndType(
+        DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", documentId),
+        DocumentsContract.Document.MIME_TYPE_DIR)
+    }
+    val treeUri = SafNativeRoots.resolve(activity, rootId)
+    val target = findSafDocument(treeUri, relativePath)?.takeIf { it.isDirectory } ?: return null
+    return Intent(Intent.ACTION_VIEW).setDataAndType(target.uri, DocumentsContract.Document.MIME_TYPE_DIR)
+      .addFlags(safOpenWithFlags(true, false, treeGrant = true))
+      .apply { clipData = ClipData.newRawUri("Syncpeer folder", Uri.parse(treeUri)) }
   }
 
   private fun findSafDocument(treeUri: String, relativePath: String): DocumentFile? {

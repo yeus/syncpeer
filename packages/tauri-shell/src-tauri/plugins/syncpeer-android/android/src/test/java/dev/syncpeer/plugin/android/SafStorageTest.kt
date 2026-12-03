@@ -94,4 +94,23 @@ class SafStorageTest {
       digest,
     )
   }
+
+  @Test fun directPathsMapToTheSharedStorageDocumentTheyNameOrNothing() {
+    val root = Files.createTempDirectory("syncpeer-direct-view").toFile()
+    val outside = Files.createTempDirectory("syncpeer-direct-view-outside").toFile()
+    try {
+      File(root, "Download/Camera").mkdirs()
+      assertEquals("primary:Download", directPathDocumentId(root, File(root, "Download").path, ""))
+      assertEquals("primary:Download/Camera",
+        directPathDocumentId(root, File(root, "Download").path, "Camera"))
+      assertEquals("primary:", directPathDocumentId(root, root.path, ""))
+      assertNull("paths outside shared storage have no document",
+        directPathDocumentId(root, outside.path, ""))
+      assertNull("a relative path cannot escape the folder",
+        directPathDocumentId(root, File(root, "Download").path, "../Documents"))
+    } finally {
+      root.deleteRecursively()
+      outside.deleteRecursively()
+    }
+  }
 }

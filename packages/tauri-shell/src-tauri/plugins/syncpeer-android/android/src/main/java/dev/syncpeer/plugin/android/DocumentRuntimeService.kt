@@ -260,6 +260,10 @@ class DocumentRuntimeService : Service() {
             : message.includes("folder is not open") ? "folder-not-open"
             : message.includes("Folder credentials are unavailable") ? "folder-credentials"
             : message.includes("Document folder is unavailable") ? "folder-unavailable"
+            : message.includes("open documents before") ? "open-documents"
+            : message.includes("no completed storage migration") ? "migration-missing"
+            : message.includes("storage changed since the migration") ? "migration-changed"
+            : message.includes("storage backend requires migration") ? "backend-migration-required"
             : message.includes("Folder storage is not open") ? "folder-not-open"
             : message.includes("Custom key") ? "other"
             : message.includes("Replica file is unavailable") ? "replica-unavailable"
@@ -298,17 +302,17 @@ class DocumentRuntimeService : Service() {
           val type = failure.optString("type").takeIf { it in setOf(
             "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
             "URIError", "DOMException", "NotAllowedError", "OperationError") } ?: "Other"
-          val category = failure.optString("category").takeIf { it in setOf(
-            "storage-request", "protected-metadata-key", "keystore-key-missing",
-            "vault-locked", "local-profile-exists", "folder-not-open", "folder-credentials",
-            "replica-unavailable", "document-unavailable", "stale", "remote-only",
-            "invalid-document-id", "too-many-open", "permission", "other") } ?: "other"
+          val category = failure.optString("category")
+            .takeIf { it in documentRuntimeFailureCategories } ?: "other"
+          val messageHash = failure.optString("messageHash").takeIf { it.matches(Regex("[0-9a-f]{8}")) }
+          val messageLength = failure.optInt("messageLength", -1).coerceIn(0, 4096)
+          // The fingerprint identifies which app-authored refusal fired without
+          // storing its text, so an "other" failure is still diagnosable.
           DiagnosticLogJournal.recordNative(applicationContext, "native.document.command_failed",
             "error", JSONObject().put("operation",
               input.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other")
-              .put("stage", stage).put("errorType", type).put("category", category))
-          val messageHash = failure.optString("messageHash").takeIf { it.matches(Regex("[0-9a-f]{8}")) }
-          val messageLength = failure.optInt("messageLength", -1).coerceIn(0, 4096)
+              .put("stage", stage).put("errorType", type).put("category", category)
+              .put("messageHash", messageHash ?: JSONObject.NULL).put("messageLength", messageLength))
           val safeOperation = input.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other"
           if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
             Log.w("SyncpeerRuntime", "document command failed: operation=$safeOperation stage=$stage " +

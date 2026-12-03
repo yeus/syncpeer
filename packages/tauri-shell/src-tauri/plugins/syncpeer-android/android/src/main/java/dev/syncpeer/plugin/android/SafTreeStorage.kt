@@ -49,6 +49,22 @@ private fun directPathForTreeUri(context: Context, uri: Uri): String? {
   return java.io.File(root, relative).canonicalPath
 }
 
+/**
+ * Shared-storage document id ("primary:<relative path>") for a directory inside a
+ * direct folder, so other apps can open the real directory. This is the inverse
+ * of [directPathForTreeUri] for the primary volume; anything outside it is null.
+ */
+internal fun directPathDocumentId(sharedRoot: java.io.File, folderPath: String, relativePath: String): String? {
+  val rootPath = sharedRoot.canonicalPath.trimEnd('/')
+  val folder = java.io.File(folderPath).canonicalFile
+  val target = (if (relativePath.isEmpty()) folder else java.io.File(folder, relativePath)).canonicalPath.trimEnd('/')
+  val folderCanonical = folder.path.trimEnd('/')
+  if (target != folderCanonical && !target.startsWith("$folderCanonical/")) return null
+  if (target == rootPath) return "primary:"
+  if (!target.startsWith("$rootPath/")) return null
+  return "primary:" + target.removePrefix("$rootPath/")
+}
+
 /** Read-only child-directory listing for the direct-path picker. */
 internal fun directDirectoryListing(root: java.io.File, path: String): Map<String, Any?> {
   val canonicalRoot = root.canonicalFile

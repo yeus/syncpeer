@@ -392,6 +392,47 @@ test("document conversion previews and merges an existing native directory", asy
   } finally { await documents.close(); }
 });
 
+test("routine folder reconnection after a conversion keeps the native binding", async () => {
+  const { openStorage, roots } = memoryDocumentStorage();
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "conversion-reconnect-fixture", deviceCounterId: "33", openStorage,
+    profile: await openStorage("profile"), randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  const credential = { id: "camera", label: "Camera", password: "synthetic-camera-password" };
+  try {
+    await documents.initialize();
+    await documents.createLocalVault();
+    await documents.register(credential);
+    const fileId = (await documents.create(encodeDocumentId("camera", ""), "photo.txt", false)).id;
+    const handle = await documents.open(fileId, "w");
+    await documents.write(handle, 0, new TextEncoder().encode("photo"));
+    await documents.flush(handle);
+    await documents.release(handle);
+    await (await openStorage("camera-native")).initializeReplica({ adoptExisting: true });
+    const preview = await documents.folderConversionPreview("camera", "camera-native");
+    await documents.startFolderConversion("camera", "camera-native", preview.planHash);
+
+    // The shared-folder observer reconnects with the peer credential only; it
+    // does not know (and must not need to know) the local storage binding.
+    await documents.register(credential);
+    const folder = (await documents.status()).folders.find(value => value.id === "camera")!;
+    assert.equal(folder.storageBackend, "native");
+    assert.equal(folder.nativeRootId, "camera-native");
+    assert.ok(roots.get("camera-native")!.files.has("photo.txt"), "reconnecting leaves the directory intact");
+
+    await assert.rejects(documents.register({ ...credential, storageBackend: "virtual" }),
+      /storage backend requires migration/, "an explicit different backend is still refused");
+    await assert.rejects(documents.register({ ...credential, storageBackend: "native", nativeRootId: "elsewhere" }),
+      /storage backend requires migration/, "an explicit different directory is still refused");
+
+    const outcome = await documents.finalizeFolderMigration("camera", true);
+    assert.equal(outcome.kind, "encrypted-removed");
+  } finally { await documents.close(); }
+});
+
 test("the conversion preview inspects a markerless direct directory read-only", async () => {
   const { openStorage: openBacking, roots } = memoryDocumentStorage();
   const direct = "camera-direct";

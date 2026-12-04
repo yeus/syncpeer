@@ -17,6 +17,8 @@ export type ServiceFavoriteSyncStatus = {
   folderCount: number;
   itemOrdinal: number;
   itemCount: number;
+  /** Estimated files still to process in the current folder, when reported. */
+  pendingCount?: number;
   resultCount: number;
   problemCount: number;
   waitingCount: number;
@@ -75,10 +77,14 @@ export const parseServiceFavoriteSyncStatus = (value: unknown): ServiceFavoriteS
     if (!Number.isSafeInteger(data[key]) || (data[key] as number) < 0 ||
       (data[key] as number) > maximum) return null;
   }
+  const pendingCount = data.pendingCount;
+  if (pendingCount !== undefined && (!Number.isSafeInteger(pendingCount) || (pendingCount as number) < 0 ||
+    (pendingCount as number) > 1_000_000)) return null;
   return { stage: stage as ServiceFavoriteSyncStatus["stage"], stalled: data.stalled,
     runId: data.runId as number, folderOrdinal: data.folderOrdinal as number,
     folderCount: data.folderCount as number, itemOrdinal: data.itemOrdinal as number,
     itemCount: data.itemCount as number, resultCount: data.resultCount as number,
+    ...(pendingCount !== undefined ? { pendingCount: pendingCount as number } : {}),
     problemCount: data.problemCount as number, waitingCount: data.waitingCount as number,
     elapsedMs: data.elapsedMs as number, idleMs: data.idleMs as number,
     transferredBytes: data.transferredBytes as number, totalBytes: data.totalBytes as number };

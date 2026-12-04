@@ -28,7 +28,8 @@ import type { CachedFileRecord } from "../ui/browserClient.js";
 import { cachedFileKey, sameDeviceId } from "../ui/helpers.js";
 import { deleteDocumentBaseline, loadDocumentBaseline, saveDocumentBaseline } from "./documentBaseline.js";
 import { clearFavoriteRenames, loadFavoriteSyncState, recordFavoriteRename,
-  removeFavoriteSyncEntry, saveFavoriteSyncEntries, type FavoriteSyncEntry } from "./documentFavoriteState.js";
+  removeFavoriteSyncEntry, saveFavoriteSyncEntries, saveFavoriteSyncSummary,
+  type FavoriteSyncEntry, type FavoriteSyncSummary } from "./documentFavoriteState.js";
 import { classifyFavoritePath, folderSyncSelection } from "../ui/favoriteSelection.js";
 import { defaultFolderSettings, type SyncpeerProfileSettings } from "./profileSettings.js";
 import { cacheQuotaBytes, planCacheEvictions } from "./profileSettings.js";
@@ -273,7 +274,7 @@ const removeReplicaPaths = async (
 // reads or UI bookkeeping may leave the reconciliation generation unchanged.
 const syncNeutralOperations = new Set(["status", "profileSettings", "connectionPasswords", "ownedDevices",
   "publishedRead", "cacheRegistrations", "cachedFiles", "favoriteSyncState", "syncBaseline",
-  "loadDirectorySnapshot", "directorySnapshot", "uiState", "saveUiState"]);
+  "saveFavoriteSyncSummary", "loadDirectorySnapshot", "directorySnapshot", "uiState", "saveUiState"]);
 
 const runQueued = <T>(runtime: DocumentRuntime, fn: () => Promise<T>, operation = "other"): Promise<T> => {
   const mutates = !syncNeutralOperations.has(operation);
@@ -2721,6 +2722,11 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
       const { bytes, key } = favoriteStateTarget(runtime, folderId);
       await saveFavoriteSyncEntries(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, entries);
     }),
+  saveFavoriteSyncSummary: (folderId: string, summary: FavoriteSyncSummary) =>
+    runQueued(runtime, async () => {
+      const { bytes, key } = favoriteStateTarget(runtime, folderId);
+      await saveFavoriteSyncSummary(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, summary);
+    }, "saveFavoriteSyncSummary"),
   clearFavoriteRenames: (folderId: string, paths: string[]) => runQueued(runtime, async () => {
     const { bytes, key } = favoriteStateTarget(runtime, folderId);
     await clearFavoriteRenames(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, paths);

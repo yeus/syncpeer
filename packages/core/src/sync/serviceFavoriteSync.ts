@@ -7,8 +7,8 @@ import { createSha256DownloadSink, type FileDownloadSink, type FileUploadSource 
 import type { DocumentFilesystem } from "./documentFilesystem.js";
 import type { FolderRegistration } from "./folderRegistry.js";
 import { favoriteRetryDelayMs, type FavoriteRename,
-  type FavoriteSyncEntry } from "./documentFavoriteState.js";
-import { applyFavoriteRename, planFavoriteCandidates, planFavoriteRename,
+  type FavoriteSyncEntry, type FavoriteSyncSummary } from "./documentFavoriteState.js";
+import { applyFavoriteRename, estimateFavoriteWork, planFavoriteCandidates, planFavoriteRename,
   planFavoriteRenames, planFavoriteSync, type FavoriteCandidate,
   type FavoriteRemoteVersion } from "./favoriteSyncPlan.js";
 import { classifyFavoritePath, collectFavoriteFiles, folderSyncSelection, type FavoriteExclusion } from "../ui/favoriteSelection.js";
@@ -34,6 +34,8 @@ export type FavoriteSyncProgress = {
   folderCount: number;
   itemOrdinal?: number;
   itemCount?: number;
+  /** Estimated files still to process in this folder; counts only. */
+  pendingCount?: number;
   transferredBytes?: number;
   totalBytes?: number;
 };
@@ -493,10 +495,15 @@ const syncFolderFavorites = async (args: {
   onClean?: () => void;
   shouldYield?: () => boolean;
   report?: (stage: FavoriteSyncProgress["stage"], itemOrdinal?: number, itemCount?: number,
-    transferredBytes?: number, totalBytes?: number) => void;
+    transferredBytes?: number, totalBytes?: number, pendingCount?: number) => void;
 }): Promise<FavoriteSyncResult[]> => {
   const { documents, remoteFs, folder, favorites, exclusions, patterns, nowMs, report, shouldYield } = args;
   const deferred = () => favoriteFolderResults(folder.id, favorites, "waiting", "Manual transfer has priority.");
+  const summaryOf = (phase: FavoriteSyncSummary["phase"], pending: number, problems: number): FavoriteSyncSummary =>
+    ({ phase, pending, problems, checkedAtMs: nowMs });
+  // Folder summary is UI-advisory; a failed write must never abort synchronization.
+  const writeSummary = (value: FavoriteSyncSummary) =>
+    documents.saveFavoriteSyncSummary(folder.id, value).catch(() => undefined);
   if (shouldYield?.()) return deferred();
   report?.("index");
   let indexState = await remoteFs.getFolderSyncState(folder.id);
@@ -505,6 +512,7 @@ const syncFolderFavorites = async (args: {
     indexState = await remoteFs.getFolderSyncState(folder.id);
   }
   if (indexState?.indexReceived !== true) {
+    await writeSummary(summaryOf("waiting", 0, 0));
     return favoriteFolderResults(folder.id, favorites, "waiting", "Folder index is still being received.");
   }
   if (shouldYield?.()) return deferred();
@@ -514,6 +522,7 @@ const syncFolderFavorites = async (args: {
     cached = await documents.cachedFiles(folder.id);
     state = await documents.favoriteSyncState(folder.id);
   } catch (error) {
+    await writeSummary(summaryOf("waiting", 0, 0));
     return favoriteFolderResults(folder.id, favorites, "unavailable",
       error instanceof Error ? error.message : "Document folder is unavailable.");
   }
@@ -543,9 +552,17 @@ const syncFolderFavorites = async (args: {
     reportTransfer: (stage, transferredBytes, totalBytes) =>
       report?.(stage, itemOrdinal, itemCount, transferredBytes, totalBytes) };
   const results: FavoriteSyncResult[] = [];
+  const summarizeResults = (): FavoriteSyncSummary => {
+    const problems = results.filter(item => item.result === "conflict" || item.result === "error").length;
+    const pending = results.filter(item => item.result === "waiting").length;
+    return summaryOf(problems > 0 ? "attention" : pending > 0 ? "waiting" : "synced", pending, problems);
+  };
   if (shouldYield?.()) return deferred();
   const hadRenames = context.renames.length > 0;
-  if (!await runRenames(context, results)) return results;
+  if (!await runRenames(context, results)) {
+    await writeSummary(summarizeResults());
+    return results;
+  }
   if (hadRenames) {
     cached = await documents.cachedFiles(folder.id);
     context.cached = new Map(cached.map(file => [file.path, file]));
@@ -595,21 +612,32 @@ const syncFolderFavorites = async (args: {
       local: { sizeBytes: file.sizeBytes, modifiedMs: file.modifiedMs ?? file.cachedAtMs, baseline: file.syncBaseline } });
   }
   itemCount = candidates.length;
+  const estimate = estimateFavoriteWork(candidates, context.cached, context.entries);
+  await writeSummary(summaryOf(estimate.pending > 0 ? "syncing" : "synced", estimate.pending, estimate.problems));
+  let summaryWrittenAtMs = Date.now();
   for (const [index, candidate] of candidates.entries()) {
     // Never interrupt a publication, deletion, or rename transaction. Discard
     // the remaining plan so a manual transfer cannot make its baselines stale.
-    if (shouldYield?.()) return results.concat(candidates.slice(index).map(item => ({
-      folderId: folder.id, path: item.path, result: "waiting" as const, message: "Manual transfer has priority.",
-    })));
+    if (shouldYield?.()) {
+      await writeSummary(summaryOf("waiting", Math.max(0, estimate.pending - index), estimate.problems));
+      return results.concat(candidates.slice(index).map(item => ({
+        folderId: folder.id, path: item.path, result: "waiting" as const, message: "Manual transfer has priority.",
+      })));
+    }
     itemOrdinal = index + 1;
-    report?.("processing", itemOrdinal, itemCount);
+    report?.("processing", itemOrdinal, itemCount, undefined, undefined, Math.max(0, estimate.pending - index));
     results.push(await runCandidate(context, candidate));
+    if ((index + 1) % 25 === 0 || Date.now() - summaryWrittenAtMs >= 5000) {
+      summaryWrittenAtMs = Date.now();
+      await writeSummary(summaryOf("syncing", Math.max(0, estimate.pending - index - 1), estimate.problems));
+    }
   }
   const retained = pruneEntries(context.entries, candidates, activeFavorites, context.renames);
   if (Object.keys(retained).length !== Object.keys(context.entries).length) {
     context.entries = retained;
     await context.persist();
   }
+  await writeSummary(summarizeResults());
   if (!shouldYield?.() && results.every(result => result.result === "unchanged")) args.onClean?.();
   return results;
 };
@@ -651,10 +679,11 @@ export async function syncServiceFileFavorites(
     const favorites = folderSyncSelection(folderId, folderSettings, folder.storageBackend);
     const folderOrdinal = index + 1, folderCount = targets.length;
     const emit = (stage: FavoriteSyncProgress["stage"], itemOrdinal?: number, itemCount?: number,
-      transferredBytes?: number, totalBytes?: number) =>
+      transferredBytes?: number, totalBytes?: number, pendingCount?: number) =>
       report({ stage, folderOrdinal, folderCount,
         ...(itemOrdinal !== undefined ? { itemOrdinal } : {}),
         ...(itemCount !== undefined ? { itemCount } : {}),
+        ...(pendingCount !== undefined ? { pendingCount } : {}),
         ...(transferredBytes !== undefined ? { transferredBytes } : {}),
         ...(totalBytes !== undefined ? { totalBytes } : {}) });
     try {

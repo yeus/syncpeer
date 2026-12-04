@@ -6,8 +6,22 @@ const STATE_NAME = ".syncpeer-favorite-sync";
 const maxEntries = 10_000;
 const maxRenames = 1_000;
 const phases = new Set(["synced", "downloading", "uploading", "deleting-remote", "deleting-local", "conflict", "error"]);
+const summaryPhases = new Set(["checking", "syncing", "synced", "waiting", "attention"]);
+const maxSummaryCount = 1_000_000;
 
 export type FavoriteSyncPhase = "synced" | "downloading" | "uploading" | "deleting-remote" | "deleting-local" | "conflict" | "error";
+
+export type FavoriteSyncSummaryPhase = "checking" | "syncing" | "synced" | "waiting" | "attention";
+
+/** Folder-level, path-free progress written by the sync owner for the UI. */
+export interface FavoriteSyncSummary {
+  phase: FavoriteSyncSummaryPhase;
+  /** Estimated files still to process; never undercounts real work. */
+  pending: number;
+  /** Stored conflict or error entries that need a user decision. */
+  problems: number;
+  checkedAtMs: number;
+}
 
 export interface FavoriteSyncEntry {
   phase: FavoriteSyncPhase;
@@ -28,6 +42,7 @@ export interface FavoriteRename {
 export interface FavoriteSyncState {
   entries: Record<string, FavoriteSyncEntry>;
   renames: FavoriteRename[];
+  summary?: FavoriteSyncSummary;
 }
 
 export const emptyFavoriteSyncState = (): FavoriteSyncState => ({ entries: {}, renames: [] });
@@ -67,6 +82,22 @@ const validateRename = (value: unknown): FavoriteRename => {
   return { from: safePath(rename.from), to: safePath(rename.to), atMs: safeTime(rename.atMs) };
 };
 
+const summaryCount = (value: unknown): number => {
+  if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > maxSummaryCount) {
+    throw new Error("Invalid favorite sync summary.");
+  }
+  return Number(value);
+};
+
+const validateSummary = (value: unknown): FavoriteSyncSummary | undefined => {
+  if (value === undefined) return undefined;
+  const summary = value as Partial<FavoriteSyncSummary>;
+  if (!summary || typeof summary !== "object" || typeof summary.phase !== "string" ||
+    !summaryPhases.has(summary.phase)) throw new Error("Invalid favorite sync summary.");
+  return { phase: summary.phase as FavoriteSyncSummaryPhase, pending: summaryCount(summary.pending),
+    problems: summaryCount(summary.problems), checkedAtMs: safeTime(summary.checkedAtMs) };
+};
+
 const validateEntries = (value: unknown): Record<string, FavoriteSyncEntry> => {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length > maxEntries) {
     throw new Error("Invalid favorite sync state.");
@@ -86,10 +117,12 @@ const readState = async (bytes: ReplicaByteStorage, folderKey: Uint8Array): Prom
   const data = await readEncryptedRecord({ size: info.size, readRange: (offset, size) => bytes.readRange(STATE_NAME, offset, size) }, folderKey, STATE_NAME);
   try {
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)) as {
-      format?: unknown; entries?: unknown; renames?: unknown;
+      format?: unknown; entries?: unknown; renames?: unknown; summary?: unknown;
     };
     if (!value || value.format !== 1) throw new Error("Invalid favorite sync state.");
-    return { entries: validateEntries(value.entries ?? {}), renames: validateRenames(value.renames ?? []) };
+    const summary = validateSummary(value.summary);
+    return { entries: validateEntries(value.entries ?? {}), renames: validateRenames(value.renames ?? []),
+      ...(summary ? { summary } : {}) };
   } finally { data.fill(0); }
 };
 
@@ -120,7 +153,18 @@ export async function saveFavoriteSyncEntries(bytes: ReplicaByteStorage, options
     if (!stored.resolution || merged[path]?.resolution) continue;
     if (merged[path]) merged[path] = { ...merged[path], resolution: stored.resolution };
   }
-  await writeState(bytes, options, { entries: validateEntries(merged), renames: current.renames });
+  await writeState(bytes, options, { entries: validateEntries(merged), renames: current.renames,
+    ...(current.summary ? { summary: current.summary } : {}) });
+}
+
+/** Folder-level progress written by the sync owner; entries and renames are kept. */
+export async function saveFavoriteSyncSummary(bytes: ReplicaByteStorage, options: {
+  folderKey: Uint8Array; randomBytes: (size: number) => Uint8Array | Promise<Uint8Array>;
+}, summary: FavoriteSyncSummary): Promise<void> {
+  const current = await readState(bytes, options.folderKey);
+  const next = validateSummary(summary);
+  if (!next) throw new Error("Invalid favorite sync summary.");
+  await writeState(bytes, options, { entries: current.entries, renames: current.renames, summary: next });
 }
 
 /** Drops one entry, used by the service to consume an executed resolution and by
@@ -132,7 +176,8 @@ export async function removeFavoriteSyncEntry(bytes: ReplicaByteStorage, options
   const current = await readState(bytes, options.folderKey);
   const entries = { ...current.entries };
   delete entries[safePath(path)];
-  await writeState(bytes, options, { entries, renames: current.renames });
+  await writeState(bytes, options, { entries, renames: current.renames,
+    ...(current.summary ? { summary: current.summary } : {}) });
 }
 
 export async function recordFavoriteRename(bytes: ReplicaByteStorage, options: {
@@ -142,7 +187,8 @@ export async function recordFavoriteRename(bytes: ReplicaByteStorage, options: {
   const next = validateRename(rename);
   const renames = [...current.renames.filter(entry => entry.from !== next.from && entry.to !== next.to),
     next].slice(-maxRenames);
-  await writeState(bytes, options, { entries: current.entries, renames });
+  await writeState(bytes, options, { entries: current.entries, renames,
+    ...(current.summary ? { summary: current.summary } : {}) });
 }
 
 export async function clearFavoriteRenames(bytes: ReplicaByteStorage, options: {
@@ -152,5 +198,6 @@ export async function clearFavoriteRenames(bytes: ReplicaByteStorage, options: {
   const removed = new Set(paths.map(safePath));
   const current = await readState(bytes, options.folderKey);
   const renames = current.renames.filter(entry => !removed.has(entry.from) && !removed.has(entry.to));
-  await writeState(bytes, options, { entries: current.entries, renames });
+  await writeState(bytes, options, { entries: current.entries, renames,
+    ...(current.summary ? { summary: current.summary } : {}) });
 }

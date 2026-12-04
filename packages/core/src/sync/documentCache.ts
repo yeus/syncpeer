@@ -8,6 +8,7 @@ import { assertReplicaPath } from "./replicaPaths.js";
 import { encodeDocumentId } from "./documentId.js";
 import type { FolderInfo } from "../core/model/remoteFs.js";
 import { defaultFolderSettings, defaultProfileSettings, type SyncpeerProfileSettings } from "./profileSettings.js";
+import type { FavoriteSyncSummary } from "./documentFavoriteState.js";
 import type { OwnedSpaceDevice } from "./personalSpaceSharing.js";
 
 /** Route prepared folders to the service owner, never mirror two writable copies.
@@ -519,10 +520,12 @@ class DocumentCache {
         const states = [];
         for (const folderId of folderIds) {
           if (!await this.owner(folderId)) continue;
-          const state = await this.request<{ entries: Record<string, Omit<FavoriteSyncStateRecord, "path">> }>(
+          const state = await this.request<{ entries: Record<string, Omit<FavoriteSyncStateRecord, "path">>;
+            summary?: FavoriteSyncSummary }>(
             { operation: "favoriteSyncState", folderId });
           states.push({ folderId,
-            entries: Object.entries(state.entries).map(([path, entry]) => ({ path, ...entry })) });
+            entries: Object.entries(state.entries).map(([path, entry]) => ({ path, ...entry })),
+            ...(state.summary ? { summary: state.summary } : {}) });
         }
         return states;
       },

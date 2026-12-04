@@ -961,3 +961,67 @@ test("a failed offline directory snapshot does not abort downloaded favorites", 
   await documents.release(reader);
   await documents.close();
 });
+
+test("persists a folder summary after a clean pass", async () => {
+  const { documents } = await createFixture();
+  const { remote } = fakeRemote(new Map([["notes.txt", { bytes: encoder.encode("from peer"), modifiedMs: 10 }]]));
+  try {
+    const { results } = await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 1000 });
+    assert.equal(results[0].result, "downloaded");
+    assert.deepEqual((await documents.favoriteSyncState("folder")).summary,
+      { phase: "synced", pending: 0, problems: 0, checkedAtMs: 1000 });
+  } finally { await documents.close(); }
+});
+
+test("reports attention when a stored favorite entry still needs a decision", async () => {
+  const { documents } = await createFixture();
+  const { remote } = fakeRemote(new Map([["notes.txt", { bytes: encoder.encode("from peer"), modifiedMs: 10 }]]));
+  try {
+    await documents.saveFavoriteSyncEntries("folder", { "notes.txt": {
+      phase: "conflict", attempts: 1, updatedAtMs: 1000, nextAttemptMs: 999_999,
+      message: "Synthetic conflict." } });
+    const { results } = await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, { nowMs: 1000 });
+    assert.equal(results[0].result, "conflict");
+    assert.deepEqual((await documents.favoriteSyncState("folder")).summary,
+      { phase: "attention", pending: 0, problems: 1, checkedAtMs: 1000 });
+  } finally { await documents.close(); }
+});
+
+test("reports pending work while a folder is processed", async () => {
+  const { documents } = await createFixture();
+  const { remote } = fakeRemote(new Map([["notes.txt", { bytes: encoder.encode("from peer"), modifiedMs: 10 }]]));
+  const progress: Array<{ stage: string; pendingCount?: number; itemCount?: number }> = [];
+  try {
+    await syncServiceFileFavorites(documents, remote as unknown as RemoteFs, {
+      nowMs: 1000,
+      onProgress: value => progress.push({ stage: value.stage,
+        ...(value.pendingCount === undefined ? {} : { pendingCount: value.pendingCount }),
+        ...(value.itemCount === undefined ? {} : { itemCount: value.itemCount }) }),
+    });
+    const processing = progress.filter(value => value.stage === "processing");
+    assert.equal(processing.length, 1);
+    assert.equal(processing[0].pendingCount, 1);
+    assert.equal(processing[0].itemCount, 1);
+    assert.ok(!JSON.stringify(progress).includes("notes.txt"), "Progress must never carry paths.");
+  } finally { await documents.close(); }
+});
+
+test("a folder summary keeps pending renames and entries", async () => {
+  const { documents, folderId } = await createFixture();
+  try {
+    const content = encoder.encode("from peer");
+    await cacheRemoteFile(documents, "notes.txt", content, 10);
+    await documents.rename(encodeDocumentId(folderId, "notes.txt"), "renamed.txt");
+    const summary = { phase: "syncing" as const, pending: 3, problems: 1, checkedAtMs: 1000 };
+    await documents.saveFavoriteSyncSummary("folder", summary);
+    const saved = await documents.favoriteSyncState("folder");
+    assert.equal(saved.renames.length, 1);
+    assert.deepEqual(saved.summary, summary);
+
+    await documents.saveFavoriteSyncEntries("folder", { "renamed.txt": {
+      phase: "synced", attempts: 0, updatedAtMs: 1000, nextAttemptMs: 0 } });
+    const updated = await documents.favoriteSyncState("folder");
+    assert.deepEqual(updated.summary, summary, "An entry write keeps the folder summary.");
+    assert.deepEqual(updated.entries["renamed.txt"]?.phase, "synced");
+  } finally { await documents.close(); }
+});

@@ -1,7 +1,8 @@
-import type { FavoriteRecord } from "../ui/browserClient.js";
+import type { CachedFileRecord, FavoriteRecord } from "../ui/browserClient.js";
 import { classifyFavoritePath, type FavoriteExclusion } from "../ui/favoriteSelection.js";
 import { normalizePath } from "../ui/helpers.js";
 import type { FileEntry } from "../core/model/remoteFs.js";
+import type { FavoriteSyncEntry } from "./documentFavoriteState.js";
 
 export interface FavoriteSyncBaseline {
   hash: string;
@@ -196,4 +197,28 @@ export function planFavoriteCandidates(input: {
       local: { sizeBytes: file.sizeBytes, modifiedMs: file.modifiedMs, ...(baseline ? { baseline } : {}) } });
   }
   return [...candidates.values()].sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/** Cheap upper bound of the work left in one folder. It needs no hashing, so a
+ * metadata-only change whose content turns out identical still counts as
+ * pending; it never undercounts real work. `problems` is the number of stored
+ * conflict or error entries, not a new diagnosis.
+ */
+export function estimateFavoriteWork(
+  candidates: readonly FavoriteCandidate[],
+  cachedByPath: ReadonlyMap<string, Pick<CachedFileRecord, "localVersionKey" | "syncBaseline">>,
+  entries: Readonly<Record<string, Pick<FavoriteSyncEntry, "phase">>>,
+): { pending: number; problems: number } {
+  let pending = 0, problems = 0;
+  for (const candidate of candidates) {
+    const cached = cachedByPath.get(candidate.path);
+    const baseline = candidate.local?.baseline ?? cached?.syncBaseline;
+    if (candidate.uploadOnly || !baseline || baseline.localDeletion || !candidate.remote || !candidate.local ||
+      candidate.remote.size !== baseline.sizeBytes ||
+      candidate.remote.modifiedMs !== baseline.modifiedMs ||
+      cached?.localVersionKey !== baseline.versionKey) pending += 1;
+    const phase = entries[candidate.path]?.phase;
+    if (phase === "conflict" || phase === "error") problems += 1;
+  }
+  return { pending, problems };
 }

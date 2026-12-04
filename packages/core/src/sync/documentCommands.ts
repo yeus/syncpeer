@@ -199,6 +199,14 @@ function saveFavoriteSyncEntries({ documents, command, text }: DocumentCommandCo
     command.entries as Parameters<Documents["saveFavoriteSyncEntries"]>[1]);
 }
 
+function saveFavoriteSyncSummary({ documents, command, text }: DocumentCommandContext) {
+  if (!command.summary || typeof command.summary !== "object" || Array.isArray(command.summary)) {
+    throw new Error("Invalid favorite sync summary.");
+  }
+  return documents.saveFavoriteSyncSummary(text("folderId"),
+    command.summary as Parameters<Documents["saveFavoriteSyncSummary"]>[1]);
+}
+
 function beginDownload({ documents, command, text, integer, blocks }: DocumentCommandContext) {
   if (typeof command.encrypted !== "boolean") throw new Error("Invalid download encryption metadata.");
   return documents.beginDownload(text("folderId"), text("path"), integer("size"), integer("modifiedMs"),
@@ -379,6 +387,7 @@ const commandHandlers: Record<string, CommandHandler> = {
   recordFavoriteResolution,
   clearFavoriteRenames,
   saveFavoriteSyncEntries,
+  saveFavoriteSyncSummary,
   attachDownloads: ({ documents, text }) => documents.attachDownloads(text("id")),
   nativeBulkLossPreview: ({ documents, text }) => documents.nativeBulkLossPreview(text("id")),
   folderMigrationStatus: ({ documents, text }) => documents.folderMigrationStatus(text("id")),

@@ -27,3 +27,13 @@ test("Android service events preserve valid sync diagnostics and reject untruste
   assert.deepEqual(parseServiceSessionStatusEvent(event)?.sync, valid);
   assert.equal(parseServiceSessionStatusEvent({ ...event, sync: { ...valid, stage: "secret/path" } })?.sync, undefined);
 });
+
+test("accepts only a bounded pending count and never forwards unknown properties", () => {
+  assert.equal(parseServiceFavoriteSyncStatus({ ...valid, pendingCount: 12 })?.pendingCount, 12);
+  assert.equal(parseServiceFavoriteSyncStatus({ ...valid, pendingCount: 1_000_001 }), null);
+  assert.equal(parseServiceFavoriteSyncStatus({ ...valid, pendingCount: -1 }), null);
+  assert.equal(parseServiceFavoriteSyncStatus({ ...valid, pendingCount: 1.5 }), null);
+  assert.equal(parseServiceFavoriteSyncStatus({ ...valid, pendingCount: "12" }), null);
+  const parsed = parseServiceFavoriteSyncStatus({ ...valid, pendingCount: 2, pendingPath: "secret.docx" });
+  assert.deepEqual(parsed, { ...valid, pendingCount: 2 });
+});

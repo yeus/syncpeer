@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyFavoriteRename,
+  estimateFavoriteWork,
   planFavoriteCandidates,
   planFavoriteRename,
   planFavoriteRenames,
@@ -9,7 +10,7 @@ import {
 } from "../packages/core/src/sync/favoriteSyncPlan.ts";
 import { DEFAULT_FAVORITE_IGNORE_PATTERNS } from "../packages/core/src/ui/favoriteSelection.ts";
 
-const baseline = { hash: "a".repeat(64), sizeBytes: 3, modifiedMs: 10 };
+const baseline = { hash: "a".repeat(64), sizeBytes: 3, modifiedMs: 10, versionKey: "v1" };
 const remote = { size: 3, modifiedMs: 10 };
 
 test("downloads a remote favorite that has no local copy and no baseline", () => {
@@ -176,4 +177,41 @@ test("accepts an interrupted rename publication of the same size as a resumable 
   );
   assert.equal(planFavoriteRename({ local, remoteSource: remote,
     remoteTarget: { size: 9, modifiedMs: 30 }, baseline, resumeTarget: true }).kind, "conflict");
+});
+
+test("estimates pending work without hashing and never undercounts", () => {
+  const cached = {
+    "unchanged.txt": { localVersionKey: "v1", syncBaseline: baseline },
+    "remote-edit.txt": { localVersionKey: "v1", syncBaseline: baseline },
+    "local-edit.txt": { localVersionKey: "v2", syncBaseline: baseline },
+    "missing.txt": { localVersionKey: "v1", syncBaseline: baseline },
+    "local-only.txt": { localVersionKey: "v3", syncBaseline: baseline },
+    "deleted.txt": { localVersionKey: "v1", syncBaseline: { ...baseline, localDeletion: true as const } },
+  };
+  const candidates = [
+    { path: "unchanged.txt", remote: remote, local: { sizeBytes: 3, modifiedMs: 10, baseline } },
+    { path: "remote-edit.txt", remote: { size: 3, modifiedMs: 11 }, local: { sizeBytes: 3, modifiedMs: 10, baseline } },
+    { path: "local-edit.txt", remote, local: { sizeBytes: 3, modifiedMs: 10, baseline } },
+    { path: "new.txt", remote },
+    { path: "missing.txt", remote },
+    { path: "local-only.txt", remote: { size: 4, modifiedMs: 12 }, local: { sizeBytes: 4, modifiedMs: 12, baseline } },
+    { path: "upload-only.txt", uploadOnly: true, local: { sizeBytes: 3, modifiedMs: 10, baseline } },
+    { path: "deleted.txt", remote, local: { sizeBytes: 3, modifiedMs: 10, baseline: { ...baseline, localDeletion: true as const } } },
+  ];
+  const entries = {
+    "unchanged.txt": { phase: "synced" as const },
+    "remote-edit.txt": { phase: "conflict" as const },
+    "new.txt": { phase: "error" as const },
+  };
+
+  assert.deepEqual(estimateFavoriteWork(candidates, new Map(Object.entries(cached)), entries),
+    { pending: 7, problems: 2 });
+});
+
+test("estimates an unchanged folder as complete", () => {
+  const candidates = [{ path: "unchanged.txt", remote, local: { sizeBytes: 3, modifiedMs: 10, baseline } }];
+  const cached = new Map([["unchanged.txt", { localVersionKey: "v1", syncBaseline: baseline }]]);
+
+  assert.deepEqual(estimateFavoriteWork(candidates, cached, { "unchanged.txt": { phase: "synced" } }),
+    { pending: 0, problems: 0 });
 });

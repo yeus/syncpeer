@@ -30,6 +30,7 @@ import type {
 } from "../core/model/remoteFs.js";
 import type { FileDownloadResult, FileDownloadSink, FileUploadSource } from "../transfer/stream.js";
 import type { SyncpeerProfileSettings } from "../sync/profileSettings.js";
+import type { FavoriteSyncSummary } from "../sync/documentFavoriteState.js";
 import { acceptPairingTransfer, joinPersonalSpace } from "../sync/personalSpacePairingTransport.js";
 import { createPairingInvitation, type PairingInvitation,
   type PersonalSpacePairingTransfer } from "../sync/personalSpacePairing.js";
@@ -216,6 +217,7 @@ export interface FavoriteSyncStateRecord {
 export interface FavoriteSyncStateSnapshot {
   folderId: string;
   entries: FavoriteSyncStateRecord[];
+  summary?: FavoriteSyncSummary;
 }
 
 export interface AndroidContactRecord {

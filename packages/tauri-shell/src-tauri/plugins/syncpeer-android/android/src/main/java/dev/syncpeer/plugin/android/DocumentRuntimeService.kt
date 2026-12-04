@@ -1207,6 +1207,7 @@ class DocumentRuntimeService : Service() {
     favoriteSyncTelemetry = current.copy(stage = stage,
       folderOrdinal = bounded("folderOrdinal"), folderCount = bounded("folderCount"),
       itemOrdinal = bounded("itemOrdinal"), itemCount = bounded("itemCount"),
+      pendingCount = bounded("pendingCount"),
       elapsedMs = now - favoriteSyncStartedAtMs, stalled = false, idleMs = 0,
       transferredBytes = request.optLong("transferredBytes", 0).coerceIn(0L, 9_007_199_254_740_991L),
       totalBytes = request.optLong("totalBytes", 0).coerceIn(0L, 9_007_199_254_740_991L))
@@ -1215,7 +1216,18 @@ class DocumentRuntimeService : Service() {
         (stage == "index" && current.stage == "starting")) {
       favoriteSyncLastPublishedAtMs = now
       publishSessionStatus()
+      favoriteSyncTelemetry?.let(::updateFavoriteSyncNotification)
     }
+  }
+
+  /** Update the existing service notification; never raise a new one from sync work. */
+  private fun updateFavoriteSyncNotification(snapshot: FavoriteSyncSnapshot) {
+    if (!foregroundStarted || uiIsVisible) return
+    val notice = favoriteSyncNotification(snapshot.stage, snapshot.folderOrdinal, snapshot.folderCount,
+      snapshot.pendingCount, snapshot.itemOrdinal, snapshot.itemCount,
+      snapshot.problemCount, snapshot.waitingCount)
+    SyncpeerSessionNotifications.update(this, "Syncpeer background synchronization", notice.text,
+      progressPercent = notice.progressPercent)
   }
 
   private fun startFavoriteSyncWatchdog(runId: Long) {
@@ -1285,8 +1297,7 @@ class DocumentRuntimeService : Service() {
         val data = favoriteSyncTelemetry!!
         Log.w("SyncpeerRuntime", "favorite.sync.result stage=${data.stage} total=${data.resultCount} problems=$problems waiting=$waiting durationMs=${data.elapsedMs}")
       }
-      if (problems > 0) SyncpeerSessionNotifications.update(this,
-        "Syncpeer background synchronization", "Selected files need attention in Syncpeer.")
+      updateFavoriteSyncNotification(favoriteSyncTelemetry!!)
     }
   }
 

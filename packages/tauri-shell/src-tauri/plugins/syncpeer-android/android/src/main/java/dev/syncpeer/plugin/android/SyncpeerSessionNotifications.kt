@@ -31,11 +31,12 @@ internal object SyncpeerSessionNotifications {
     context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
   }
 
-  fun update(context: Context, title: String, body: String, ongoing: Boolean = true) {
+  fun update(context: Context, title: String, body: String, ongoing: Boolean = true,
+    progressPercent: Int? = null) {
     ensureChannel(context)
     context.getSystemService(NotificationManager::class.java).notify(
       SyncpeerSessionConstants.NOTIFICATION_ID,
-      build(context, title, body, ongoing),
+      build(context, title, body, ongoing, progressPercent),
     )
   }
 
@@ -44,7 +45,8 @@ internal object SyncpeerSessionNotifications {
       .cancel(SyncpeerSessionConstants.NOTIFICATION_ID)
   }
 
-  fun build(context: Context, title: String, body: String, ongoing: Boolean): Notification {
+  fun build(context: Context, title: String, body: String, ongoing: Boolean,
+    progressPercent: Int? = null): Notification {
     val builder = NotificationCompat.Builder(context, SyncpeerSessionConstants.CHANNEL_ID)
       .setContentTitle(title)
       .setContentText(body)
@@ -55,6 +57,9 @@ internal object SyncpeerSessionNotifications {
       .setOnlyAlertOnce(true)
       .setSilent(true)
       .setPriority(NotificationCompat.PRIORITY_LOW)
+    if (progressPercent != null) {
+      builder.setProgress(100, progressPercent.coerceIn(0, 100), false)
+    }
     val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
     if (launchIntent != null) {
       launchIntent.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

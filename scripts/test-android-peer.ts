@@ -379,8 +379,12 @@ const main = async (): Promise<void> => {
     }
     // The ordinary Android transfer suite covers 128 MiB. This fixture stays
     // smaller so it can prove multi-block journal recovery plus a full
-    // DocumentsProvider hash within emulator time limits.
-    const largeFileSize = (playbackOnly ? 16 : 4) * 1024 * 1024;
+    // DocumentsProvider hash within emulator time limits. The speed harness
+    // sets SYNCPEER_E2E_LARGE_FILE_SIZE to request a larger device workload.
+    const requestedLargeFileSize = Number(process.env.SYNCPEER_E2E_LARGE_FILE_SIZE);
+    const largeFileSize = Number.isSafeInteger(requestedLargeFileSize) && requestedLargeFileSize > 0
+      ? requestedLargeFileSize
+      : (playbackOnly ? 16 : 4) * 1024 * 1024;
     const env = {
       ...process.env,
       SYNCPEER_DEV_SERVER_DEVICE_ID: fixture.fixture.remoteDeviceId,

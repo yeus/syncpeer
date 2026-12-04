@@ -104,7 +104,7 @@ const main = async (): Promise<void> => {
     {
       name: "Durable folder replica indexes",
       command: process.execPath,
-      args: ["--experimental-strip-types", "--test", "scripts/test-replica-index.ts", "scripts/test-sqlite-metadata.ts"],
+      args: ["--experimental-strip-types", "--test", "scripts/test-replica-index.ts", "scripts/test-sqlite-metadata.ts", "scripts/test-replica-receive-concurrency.ts", "scripts/test-replica-pending-batch.ts", "scripts/test-node-replica-pending-batch.ts"],
     },
     {
       name: "Folder replica pause and status controls",
@@ -120,6 +120,16 @@ const main = async (): Promise<void> => {
       name: "Large-folder metadata baseline",
       command: process.execPath,
       args: ["--experimental-strip-types", "--test", "scripts/test-metadata-benchmark.ts"],
+    },
+    {
+      name: "Android speed harness output parser",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-android-speed-parser.ts"],
+    },
+    {
+      name: "Direct-connection sync throughput and network shaping",
+      command: process.execPath,
+      args: ["--experimental-strip-types", "--test", "scripts/test-slow-network-proxy.ts", "scripts/test-sync-benchmark.ts"],
     },
     {
       name: "Storage backend migration",
@@ -204,7 +214,7 @@ const main = async (): Promise<void> => {
       name: "Android service-owned transfer jobs and staging",
       command: process.execPath,
       args: ["--import", "tsx/esm", "--test",
-        "scripts/test-service-transfer-jobs.ts", "scripts/test-service-upload-staging.ts"],
+        "scripts/test-service-transfer-jobs.ts", "scripts/test-service-upload-staging.ts", "scripts/test-service-transfer-scheduler.ts"],
     },
     {
       name: "Application connection status diagnostics",

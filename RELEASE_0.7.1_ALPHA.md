@@ -1,6 +1,6 @@
 # Syncpeer 0.7.1 alpha evidence
 
-Status: **alpha.1 sandbox-ready for all eleven 0.7.1 requirements.** On 2026-11-29 the eleventh requirement,
+Status: **alpha.1 was prepared for eleven 0.7.1 requirements. The twelfth requirement, `direct-sync-throughput-budget`, was added on 2026-12-04; it reopens alpha scope and requires alpha.2 before the release gate can be called complete.** On 2026-11-29 the eleventh requirement,
 `native-case-collision-safety`, was planned under a design/approval gate, approved, implemented and verified. The
 full feasible sandbox gate is green, including both KeePass2Android acceptance variants, the real-peer Android
 conversion run and a real `/sdcard` case-collision refusal. External checks that need a physical phone, signing
@@ -24,6 +24,7 @@ commit. The agent created these commits with the user's authorization; no tag, p
 | `android-alpha2-metadata-memory-performance` | Implemented baseline + device numbers, no bottleneck reproduced | `test-metadata-benchmark.ts`, concurrent browse test, device PSS/RSS and listing timings |
 | `folder-existing-directory-conversion` | Implemented; headless + API 36 emulator/real-peer verified | `test-folder-conversion.ts` (22), `test-folder-migration.ts` (14), `test-directory-replica.ts` (16), settings UI, SAF picker + pre-populated folder conversion, conflict copy, two-way Syncthing peer sync, restart, cleanup, overlap, conversion-preview collision refusal and missing-root refusal |
 | `native-case-collision-safety` | Implemented; headless + API 36 real-filesystem verified | `pathCaseCollisions.ts`; scan/receive fail-closed tests; capability tests; settings collision state; `test:android:peer:conversion` real `/sdcard` Photos/photos collision |
+| `direct-sync-throughput-budget` | Implemented Node gate; Android harness present, device run failed to boot | `test-sync-benchmark.ts`, `test-slow-network-proxy.ts`, `test-replica-receive-concurrency.ts`, `test-service-transfer-scheduler.ts`, `test-service-favorite-sync.ts`, `test-app-diagnostics.ts`; Android/device speed harness present; API29 emulator exited before boot, not a pass |
 
 ## Existing-directory conversion (implemented 2026-11-29)
 
@@ -69,6 +70,11 @@ one temporary file on first open; there is no explicit capability override.
 | Native case-collision tests | `node --experimental-strip-types --test scripts/test-directory-replica.ts` / `test-replica-control.ts` / `test-native-filesystem.ts`; node probe in `test-folder-sync.ts` | 16 / 12 / 10 passed, 0 failed; node probe passed |
 | Replica index and document status | `node --experimental-strip-types --test scripts/test-replica-index.ts` / `test-document-filesystem.ts` | 26 / 46 passed, 0 failed; open-scan collision retained in status |
 | Desktop case probe | `cargo test --lib native_folders` | 7 passed, 0 failed |
+| Document visibility queue bypass | `node --experimental-strip-types --test scripts/test-document-filesystem.ts` | 50/50 passed; `setVisibleFolders` resolves while a slow `saveUiState` blocks the document queue |
+| Direct-connection sync throughput | `node --experimental-strip-types --test scripts/test-slow-network-proxy.ts scripts/test-sync-benchmark.ts` | 6/6 runs per scenario passed; large 20 x 5 MiB ratio 0.94-0.95, first file 1.38-1.62 s, max gap 1.01-1.16 s; small 500 x 64 KiB ratio 1.23-1.52, first file 0.10-0.12 s, max gap 63-74 ms; all files SHA-256 verified |
+| Replica receive concurrency and pending batch | `node --experimental-strip-types --test scripts/test-replica-receive-concurrency.ts scripts/test-replica-pending-batch.ts scripts/test-node-replica-pending-batch.ts` | 2/2, 2/2 and 1/1 passed; overlapping requests, one batch index save, durable SQLite pendingBatch write and clear |
+| Service/favorite download concurrency | `node --experimental-strip-types --test scripts/test-service-transfer-scheduler.ts`; `node --import tsx/esm --test scripts/test-service-transfer-jobs.ts scripts/test-service-favorite-sync.ts` | 1/1 scheduler, 15/15 transfer jobs, 44/44 favorite sync passed |
+| In-app sync speed diagnostic | `node --import tsx/esm --test scripts/test-app-diagnostics.ts` | 13/13 passed; `core.sync_speed` is manual, read-only and skipped without a session |
 | Lint | `npm run lint` | clean |
 | App typecheck | `npm run typecheck:app` | clean |
 | Document runtime typecheck | `tsc --noEmit -p packages/tauri-shell/tsconfig.documents.json` | clean |
@@ -90,6 +96,83 @@ Device smoke checks: encrypted folder round trip, two provider roots, Local-scop
 keeping their folder, identical names never sharing an id, ids surviving restart, vault/content/ids
 surviving restart, SAF picker + native folder round trip, native binding recorded. The native folder
 wrote a real plaintext file at the selected SAF path with no duplicate copy in private storage.
+
+## Direct-connection sync throughput (implemented 2026-12-04)
+
+`direct-sync-throughput-budget` adds a measured transfer gate for direct peer sync. The Node regression
+benchmark runs two real peers over TLS through a userspace 10 MiB/s, 30 ms one-way proxy, compares the
+result with a plain HTTP fetch of the same synthetic tree through the same proxy, and verifies every file
+by SHA-256. Transfer timing starts after the authenticated session and folder index, so it measures the
+folder transfer rather than the TLS/BEP handshake or index exchange.
+
+Node gate (the approved 20 x 5 MiB and 500 x 64 KiB workloads, 6/6 passing each on 2026-12-04):
+
+| Workload | Ratio to fetch | First file | Max gap |
+| --- | --- | --- | --- |
+| 20 x 5 MiB | 0.94-0.95 | 1.38-1.62 s | 1.01-1.16 s |
+| 500 x 64 KiB | 1.23-1.52 | 0.10-0.12 s | 63-74 ms |
+
+The gate uses the full approved workloads; there is no separate ungated stress substitute. The large-file
+pool starts three files with a 200 ms stagger so completions stay inside the 1.5 s gap while the link remains
+occupied and the first file still arrives well inside 3 s.
+
+A rejected transfer now withdraws the durable `pendingBatch` before rethrowing; completed files remain
+published, but a failed local edit cannot be adopted from matching old bytes on the next scan. The SQLite
+delta header comparison includes `pendingBatch`, so the pending intent is written and later cleared in the
+production Node metadata backend; `scripts/test-node-replica-pending-batch.ts` covers that path (1/1).
+Encrypted replica tests pass 6/6 three times and the full headless encrypted-filesystem phase passes 123/123.
+The core receive path now downloads independent files concurrently with serialized commits, a targeted
+`statEntry` lookup, delta SQLite index writes and a durable `pendingBatch` recovery record. The service
+scheduler allows four concurrent downloads while uploads remain exclusive, and favorite sync overlaps up to
+four candidates while preserving result order and manual-transfer yielding. `core.sync_speed` is a manual,
+read-only in-app diagnostic (up to 20 remote files, 64 MiB cap) and is excluded from "run all".
+
+The Android harness is `scripts/test-android-speed.ts --speed-benchmark` (`npm run test:android:speed`). It
+wraps the existing Android + Syncthing real-peer transfer with a 20 MiB workload (the child honors
+`SYNCPEER_E2E_LARGE_FILE_SIZE`) and reports the test-interval throughput, including setup, publication and
+digest rather than a pure transfer rate; the parser is covered by `scripts/test-android-speed-parser.ts`.
+The Node benchmark owns the synthetic-tree and HTTP-fetch comparison. On 2026-12-04 the API29 emulator
+exited before booting, so no device numbers were recorded and the run is **not a pass**. The full 20 x 5 MiB + 500 x 64 KiB device
+workload, its HTTP baseline and the 80% device gate remain alpha.2 acceptance.
+
+The 65 s `setVisibleFolders` stall from the 2026-12-03 field log is addressed separately: provider
+visibility only mutates an in-memory set, so it no longer waits on the serialized document queue. The
+regression blocks the queue with a slow `saveUiState` and proves the setter resolves immediately
+(`test-document-filesystem.ts`, 50/50). This removes the `setVisibleFolders` waits; the underlying long
+queue holder, the 28 s listing and the 40 s storage idle remain unidentified, and `queue_wait` diagnostics
+stay in place for the next field log.
+
+## Alpha.2 working-tree automated gate (2026-12-04)
+
+The feasible automated gate for the current alpha.2 working tree (revision `0f8cc81`, dirty) is green
+after one in-scope compatibility fix. Evidence and every log are under `.tmp/alpha-gate-20261204T210225Z/`.
+This is not a clean alpha revision and does not authorize a release.
+
+| Area | Result |
+| --- | --- |
+| Lint, app/core/document typechecks, security scan, release metadata, diff/catalog | pass |
+| Production build | pass |
+| Full headless suite | 66 passed, 0 failed, 2 external opt-in skips |
+| Settings UI and screenshots | pass; screenshots 3/3 |
+| Rust `native_folders` / `replica_storage` | 7/7 and 23/23 |
+| Android plugin JVM / debug APK | BUILD SUCCESSFUL (35/35 tasks forced) / universal debug APK built |
+| KeePass core recovery | 5/5 passed with the Nix `keepassxc-cli` on PATH |
+| Local Tauri E2E and private Secret Service | 3 passed, 0 failed, 3 opt-in skips |
+| Packaged .deb build and acceptance | fresh-profile smoke, pairing/whole-folder replication and local reset pass |
+
+The only observed code failure was `Kotlin-hosted document runtime code parses on legacy Android WebView`:
+the queue diagnostic added `activeQueueOperation?.() ?? "none"` to the Kotlin inline command, which bypasses
+the Chrome 69 transpilation. It was rewritten to an ES2018-compatible property lookup and `== null` fallback;
+the document-runtime test passes 5/5 and the rerun headless suite is green. The initial E2E attempt failed
+because the sandbox PATH lacked the Nix virtual-desktop/keyring tools; adding `xvfb-run`, `openbox`, `xprop`,
+`xauth`, `gnome-keyring-daemon` and `dbus` made the private Secret Service and local Tauri E2E pass. The initial
+KeePass recovery attempt failed only because `keepassxc-cli` was not on PATH; adding the Nix `keepassxc` 2.8.0
+binary made all 5 recovery tests pass. The final static checks and production build were rerun on the current
+tree (35 dirty paths, including `DocumentRuntimeService.kt`).
+
+Android SAF/device smoke, conversion/KeePass peer acceptance, the Android speed benchmark, physical-phone
+acceptance, signed artifacts, external/public-network checks and AppImage/Flatpak remain not run. The version
+is still `0.7.1-alpha.1`; no alpha.2 artifact, checksums, clean revision or manual checklist exists.
 
 ## Known limitations
 
@@ -121,6 +204,7 @@ wrote a real plaintext file at the selected SAF path with no duplicate copy in p
 ## Pending external acceptance (cannot be satisfied in this sandbox)
 
 - Physical-phone installation, upgrade from 0.7.0, pairing, sustained synchronization and recovery.
+- Android/device direct-sync speed benchmark (20 x 5 MiB + 500 x 64 KiB) and the 80% gate; the Node gate passes, the device harness exists but the API29 emulator exited before boot on 2026-12-04, so the device run is not a pass.
 - Signed release artifacts, CI signing and packaging.
 - AppImage runtime and Flatpak on compatible hosts.
 - KeePass2Android open/save/reboot round trip on a physical phone; the emulator acceptance passes, but a
@@ -166,7 +250,9 @@ SYNCPEER_ANDROID_PEER_KEEPASS_ONLY=1 npm run test:android:peer:keepass
 npm run test:android:peer:keepass-interrupt
 ```
 
-The device smoke test needs a booted emulator or device visible to `adb`.
+The device smoke test needs a booted emulator or device visible to `adb`. The local Tauri E2E and packaged
+.deb acceptance also need the Nix dev-shell tools `xvfb-run`, `openbox`, `xprop`, `xauth`, `gnome-keyring-daemon`
+and `dbus` on PATH when not already inside `nix develop`.
 
 ## Post-alpha.1 working-tree fixes (not tagged)
 

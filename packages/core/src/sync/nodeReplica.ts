@@ -2,14 +2,15 @@ import { open, mkdir, rmdir, utimes, lstat, rm } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
-import { assertNoSymlinks, createNodeFolderSyncStorage, listNodeReplicaEntries, safePath } from "./nodeFolderStorage.js";
+import { assertNoSymlinks, createNodeFolderSyncStorage, listNodeReplicaEntries, metadataKey, safePath } from "./nodeFolderStorage.js";
 import { createFolderReplica } from "./replicaStorage.js";
 import { createNodeFileDownloadSink } from "../transfer/nodeStorage.js";
 import { defaultFolderSyncPolicy } from "./folderSync.js";
 import { createReplicaController } from "./replicaControl.js";
-import { loadSqliteReplicaIndex, saveSqliteReplicaIndex, migrateReplicaMetadata } from "./nodeReplicaMetadata.js";
+import { loadSqliteReplicaIndex, saveSqliteReplicaIndexDelta, migrateReplicaMetadata } from "./nodeReplicaMetadata.js";
 import type { NodeFolderSyncStorageOptions } from "./nodeFolderStorage.js";
 import type { CaseSensitivityReport } from "./pathCaseCollisions.js";
+import type { ReplicaIndex } from "./replicaIndex.js";
 
 const hashBytes = (bytes: Uint8Array) => new Uint8Array(createHash("sha256").update(bytes).digest());
 
@@ -107,6 +108,7 @@ export async function createNodeFolderReplica(rootPath: string, deviceCounterId:
     } finally { await file.close(); }
   };
   const caseSensitivity = await probeNodeCaseSensitivity(root);
+  let savedIndex: ReplicaIndex | null = null;
   return createReplicaController(createFolderReplica({
     caseSensitivity: caseSensitivity.caseSensitivity,
     caseSensitivityAssumed: caseSensitivity.assumed,
@@ -116,11 +118,32 @@ export async function createNodeFolderReplica(rootPath: string, deviceCounterId:
     },
     loadIndex: async () => {
       await checkHealth();
-      return loadSqliteReplicaIndex(storage.metadata);
+      const loaded = loadSqliteReplicaIndex(storage.metadata);
+      savedIndex = loaded ? { ...loaded, files: { ...loaded.files } } : null;
+      return loaded;
     },
     listEntries: async () => { await checkHealth(); return listNodeReplicaEntries(root, "", ".syncpeer-state.json"); },
+    statEntry: async relative => {
+      await checkHealth();
+      const target = path.join(root, safePath(relative));
+      await assertNoSymlinks(root, target);
+      try {
+        const metadata = await lstat(target);
+        if (metadata.isSymbolicLink()) throw new Error("Folder storage refuses symlink paths.");
+        return { path: relative, type: metadata.isDirectory() ? "directory" : "file",
+          size: metadata.isDirectory() ? 0 : metadata.size, modifiedMs: metadata.mtimeMs,
+          revision: metadataKey(metadata) };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+    },
     readRange,
-    saveIndex: async index => { await checkHealth(); saveSqliteReplicaIndex(storage.metadata, index); },
+    saveIndex: async index => {
+      await checkHealth();
+      saveSqliteReplicaIndexDelta(storage.metadata, index, savedIndex);
+      savedIndex = { ...index, files: { ...index.files } };
+    },
     flushChanges: async paths => { await checkHealth(); await flushChanges(root, paths); },
     archive: async relative => {
       await checkHealth();

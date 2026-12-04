@@ -33,7 +33,7 @@ test("replica receive passes full metadata to the shared streaming encrypted sin
         createSink: async (encrypted, size) => {
           storedName = encrypted.name; stored = new Uint8Array(size);
           return { write: async (offset, chunk) => { stored.set(chunk, offset); },
-            commit: async () => { assert.equal(index.pending?.name, info.name); published = true; }, abort: async () => assert.fail("No interruption") };
+            commit: async () => { assert.equal(index.pendingBatch?.some(pending => pending.name === info.name), true); published = true; }, abort: async () => assert.fail("No interruption") };
         } });
       return result.sink;
     },

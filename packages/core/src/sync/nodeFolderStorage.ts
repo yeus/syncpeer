@@ -73,7 +73,7 @@ export const assertNoSymlinks = async (root: string, target: string): Promise<vo
   }
 };
 
-const metadataKey = (entry: Awaited<ReturnType<typeof stat>>) => `${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeMs}:${entry.ctimeMs}`;
+export const metadataKey = (entry: Awaited<ReturnType<typeof stat>>) => `${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeMs}:${entry.ctimeMs}`;
 
 const fingerprintFile = async (absolute: string, size: number, blocks?: FileEntry["blocks"]) => {
   const file = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);

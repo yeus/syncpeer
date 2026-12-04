@@ -36,6 +36,7 @@ export function encodeReplicaIndex(index: ReplicaIndex): Uint8Array {
   }]));
   return new TextEncoder().encode(JSON.stringify({ format: 1, sequence: index.sequence, files,
     ...(index.pending ? { pending: serializeInfo(index.pending) } : {}),
+    ...(index.pendingBatch?.length ? { pendingBatch: index.pendingBatch.map(serializeInfo) } : {}),
   }));
 }
 
@@ -59,5 +60,10 @@ export function decodeReplicaIndex(bytes: Uint8Array): ReplicaIndex {
   }
   return { format: 1, sequence: stored.sequence, files,
     ...(stored.pending !== undefined ? { pending: deserializeInfo(stored.pending) } : {}),
+    ...(stored.pendingBatch !== undefined
+      ? (Array.isArray(stored.pendingBatch)
+        ? { pendingBatch: stored.pendingBatch.map(deserializeInfo) }
+        : (() => { throw new Error("Invalid persisted replica pending batch."); })())
+      : {}),
   };
 }

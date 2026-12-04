@@ -33,6 +33,41 @@ const normalizeInfo = (file: BepFileInfo): BepFileInfo => {
   };
 };
 
+/** Independent files may download together, but index commits stay ordered. */
+const SMALL_FILE_CONCURRENCY = 12;
+const MEDIUM_FILE_CONCURRENCY = 6;
+const LARGE_FILE_CONCURRENCY = 3;
+const MEDIUM_FILE_THRESHOLD_BYTES = 1024 * 1024;
+const LARGE_FILE_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const BLOCK_REQUEST_CONCURRENCY = 12;
+const LARGE_FILE_STAGGER_MS = 200;
+const delayMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+const createLimit = (limit: number) => {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>(resolve => waiters.push(resolve));
+    else active++;
+    try {
+      return await work();
+    } finally {
+      const next = waiters.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+};
+
+const createSerial = () => {
+  let tail = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = tail.then(work);
+    tail = next.then(() => undefined, () => undefined);
+    return next;
+  };
+};
+
 export async function receiveReplicaFiles(
   folderId: string,
   previous: ReplicaIndex,
@@ -79,53 +114,94 @@ export async function receiveReplicaFiles(
   }
   const index: ReplicaIndex = { ...previous, files: Object.assign(Object.create(null), previous.files) };
   let changed = false;
-  const install = async (info: BepFileInfo, sourceInfo: BepFileInfo, source: "local" | "remote") => {
-    const old = index.files[info.name];
-    const checkLocal = async () => {
-      const entry = (await storage.listEntries()).find(entry => entry.path === info.name);
-      if (entry?.revision !== (old?.cacheEvicted || old?.info.deleted ? undefined : old?.revision)) throw new Error("Local replica changed during receive.");
-    };
-    await checkLocal();
-    if (info.deleted) {
-      index.pending = info;
-      await storage.saveIndex(index);
-      if (old && !old.info.deleted) {
-        if (old.info.type !== 1 && !old.cacheEvicted) await storage.archive(info.name);
-        await checkLocal();
-        if (!old.cacheEvicted) await storage.remove(info.name, old.info.type === 1);
-      }
-    } else if (info.type === 1) {
-      index.pending = info;
-      await storage.saveIndex(index);
-      await storage.makeDirectory(info.name);
-    } else {
-      const sink = await storage.createSink(info);
-      const view = new RemoteFs(new Map([[folderId, { id: folderId, label: folderId, readOnly: false,
-        advertisedDevices: [], encrypted: false, needsPassword: false, indexReceived: true,
-        files: new Map([[info.name, { indexFile: info }]]),
-      }]]), (_folder, _name, offset, size, options) => source === "remote"
-        ? request(sourceInfo.name, offset, size, options?.hash) : storage.readRange(sourceInfo.name, offset, size),
-      async () => {}, () => {}, undefined, undefined, undefined, undefined, hash,
-      undefined, undefined, new Set(), coalesceReadRanges);
-      try {
-        await view.readFileToSink(folderId, info.name, { ...sink, commit: async () => {
-          await checkLocal();
-          if (old && !old.info.deleted && !old.cacheEvicted) await storage.archive(info.name);
-          await checkLocal();
-          index.pending = info;
-          await storage.saveIndex(index);
-          await checkLocal();
-          await sink.commit();
-        } });
-      } catch (error) { await sink.abort(error); throw error; }
+  const commit = createSerial();
+  const blockLimit = createLimit(BLOCK_REQUEST_CONCURRENCY);
+  const controller = new AbortController();
+
+  const statEntry = storage.statEntry ??
+    (async (path: string) => (await storage.listEntries()).find(entry => entry.path === path) ?? null);
+  const localCheck = (info: BepFileInfo, old: ReplicaIndex["files"][string] | undefined) => async () => {
+    const entry = await statEntry(info.name);
+    if (entry?.revision !== (old?.cacheEvicted || old?.info.deleted ? undefined : old?.revision)) {
+      throw new Error("Local replica changed during receive.");
     }
-    await storage.flushChanges([info.name]);
-    const entry = (await storage.listEntries()).find(entry => entry.path === info.name);
-    index.files[info.name] = { revision: entry?.revision ?? "deleted", info: { ...info, sequence: ++index.sequence } };
+  };
+
+  const completedPaths = new Set<string>();
+  const finish = async (info: BepFileInfo, defer = false) => {
+    if (!defer) await storage.flushChanges([info.name]);
+    const entry = await statEntry(info.name);
+    index.files[info.name] = { revision: entry?.revision ?? "deleted",
+      info: { ...info, sequence: ++index.sequence } };
+    changed = true;
+    if (defer) {
+      completedPaths.add(info.name);
+      return;
+    }
     delete index.pending;
     await storage.saveIndex(index);
-    changed = true;
   };
+
+  const installMetadata = async (info: BepFileInfo) => {
+    if (!info.deleted && info.type !== 1) throw new Error("Metadata install requires a deletion or directory.");
+    const old = index.files[info.name];
+    const checkLocal = localCheck(info, old);
+    await commit(async () => {
+      controller.signal.throwIfAborted();
+      await checkLocal();
+      if (info.deleted) {
+        index.pending = info;
+        await storage.saveIndex(index);
+        if (old && !old.info.deleted) {
+          if (old.info.type !== 1 && !old.cacheEvicted) await storage.archive(info.name);
+          await checkLocal();
+          if (!old.cacheEvicted) await storage.remove(info.name, old.info.type === 1);
+        }
+      } else {
+        index.pending = info;
+        await storage.saveIndex(index);
+        await storage.makeDirectory(info.name);
+      }
+      await finish(info);
+    });
+  };
+
+  const installFile = async (info: BepFileInfo, sourceInfo: BepFileInfo, source: "local" | "remote",
+    blockConcurrency: number) => {
+    controller.signal.throwIfAborted();
+    const old = index.files[info.name];
+    const checkLocal = localCheck(info, old);
+    await checkLocal();
+    const sink = await storage.createSink(info);
+    const requestBlock = (_folder: string, _name: string, offset: number, size: number,
+      options?: { hash?: Uint8Array }) => {
+      controller.signal.throwIfAborted();
+      return source === "remote"
+        ? blockLimit(() => request(sourceInfo.name, offset, size, options?.hash))
+        : storage.readRange(sourceInfo.name, offset, size);
+    };
+    const view = new RemoteFs(new Map([[folderId, { id: folderId, label: folderId, readOnly: false,
+      advertisedDevices: [], encrypted: false, needsPassword: false, indexReceived: true,
+      files: new Map([[info.name, { indexFile: info }]]),
+    }]]), requestBlock,
+    async () => {}, () => {}, undefined, undefined, undefined, undefined, hash,
+    undefined, undefined, new Set(), coalesceReadRanges, blockConcurrency);
+    try {
+      await view.readFileToSink(folderId, info.name, { ...sink, commit: () => commit(async () => {
+        controller.signal.throwIfAborted();
+        await checkLocal();
+        if (old && !old.info.deleted && !old.cacheEvicted) await storage.archive(info.name);
+        await checkLocal();
+        await sink.commit();
+        await finish(info, true);
+      }) });
+    } catch (error) {
+      await Promise.resolve(sink.abort(error)).catch(() => undefined);
+      throw error;
+    }
+  };
+
+  const fileTasks: Array<{ info: BepFileInfo; sourceInfo: BepFileInfo; source: "local" | "remote" }> = [];
   for (const remote of files) {
     // A peer may withdraw cached bytes and advertise the same version as
     // invalid/unavailable. This is not a deletion or a merge candidate.
@@ -138,17 +214,20 @@ export async function receiveReplicaFiles(
       replicaContentSignature(local!) === replicaContentSignature(remote)) {
       // Fetch matching bytes from an authenticated peer without advancing the
       // file version: withdrawal was not a deletion or content change.
-      await install(remote, remote, "remote");
+      if (remote.deleted || remote.type === 1) await installMetadata(remote);
+      else fileTasks.push({ info: remote, sourceInfo: remote, source: "remote" });
       continue;
     }
     if (!restoreEvicted && record?.cacheEvicted && !remote.deleted) {
       // A remote index refresh must never cause a discarded manual download
       // to be fetched again. Track an accepted newer version as unavailable.
       if (plan.action === "receive" && plan.source === "remote") {
-        index.files[remote.name] = { ...record, revision: "deleted", cacheEvicted: true,
-          info: { ...remote, sequence: ++index.sequence } };
-        await storage.saveIndex(index);
-        changed = true;
+        await commit(async () => {
+          index.files[remote.name] = { ...record, revision: "deleted", cacheEvicted: true,
+            info: { ...remote, sequence: ++index.sequence } };
+          await storage.saveIndex(index);
+          changed = true;
+        });
       }
       continue;
     }
@@ -158,14 +237,76 @@ export async function receiveReplicaFiles(
       const loser = plan.source === "local" ? remote : local!;
       const existing = index.files[plan.conflict.name]?.info;
       if (!existing || planReplicaMerge(existing, plan.conflict).action !== "keep") {
-        await install(plan.conflict, loser, plan.source === "local" ? "remote" : "local");
+        fileTasks.push({ info: plan.conflict, sourceInfo: loser,
+          source: plan.source === "local" ? "remote" : "local" });
       }
     }
     if (plan.source === "local") {
-      index.files[remote.name] = { ...index.files[remote.name], info: { ...plan.winner, sequence: ++index.sequence } };
+      await commit(async () => {
+        index.files[remote.name] = { ...index.files[remote.name],
+          info: { ...plan.winner, sequence: ++index.sequence } };
+        await storage.saveIndex(index);
+        changed = true;
+      });
+    } else if (plan.winner.deleted || plan.winner.type === 1) await installMetadata(plan.winner);
+    else fileTasks.push({ info: plan.winner, sourceInfo: remote, source: "remote" });
+  }
+
+  if (fileTasks.length > 0) {
+    await commit(async () => {
+      index.pendingBatch = fileTasks.map(task => task.info);
       await storage.saveIndex(index);
-      changed = true;
-    } else await install(plan.winner, remote, "remote");
+    });
+  }
+
+  let failure: unknown;
+  const runPool = async (tasks: typeof fileTasks, concurrency: number, blockConcurrency: number,
+    staggerMs = 0) => {
+    const queue = [...tasks];
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async (_, workerIndex) => {
+      if (staggerMs > 0 && workerIndex > 0) await delayMs(workerIndex * staggerMs);
+      for (;;) {
+        if (controller.signal.aborted) return;
+        const task = queue.shift();
+        if (!task) return;
+        try {
+          await installFile(task.info, task.sourceInfo, task.source, blockConcurrency);
+        } catch (error) {
+          failure ??= error;
+          controller.abort();
+          return;
+        }
+      }
+    });
+    await Promise.all(workers);
+  };
+  const sizeOf = (task: typeof fileTasks[number]) => Number(task.info.size ?? 0);
+  await Promise.all([
+    runPool(fileTasks.filter(task => sizeOf(task) >= LARGE_FILE_THRESHOLD_BYTES),
+      LARGE_FILE_CONCURRENCY, Math.max(2, Math.floor(BLOCK_REQUEST_CONCURRENCY / LARGE_FILE_CONCURRENCY)),
+      LARGE_FILE_STAGGER_MS),
+    runPool(fileTasks.filter(task => sizeOf(task) >= MEDIUM_FILE_THRESHOLD_BYTES &&
+      sizeOf(task) < LARGE_FILE_THRESHOLD_BYTES),
+      MEDIUM_FILE_CONCURRENCY, Math.max(2, Math.floor(BLOCK_REQUEST_CONCURRENCY / MEDIUM_FILE_CONCURRENCY))),
+    runPool(fileTasks.filter(task => sizeOf(task) < MEDIUM_FILE_THRESHOLD_BYTES),
+      SMALL_FILE_CONCURRENCY, Math.max(2, Math.floor(BLOCK_REQUEST_CONCURRENCY / SMALL_FILE_CONCURRENCY))),
+  ]);
+  if (failure) {
+    // A rejected transfer must not leave a durable pending version that a
+    // later scan could adopt from matching old bytes. Completed files remain
+    // published; the failed batch intent is withdrawn before rethrowing.
+    await commit(async () => {
+      index.pendingBatch = undefined;
+      await storage.saveIndex(index);
+    }).catch(() => undefined);
+    throw failure;
+  }
+  if (fileTasks.length > 0) {
+    await storage.flushChanges([...completedPaths]);
+    await commit(async () => {
+      index.pendingBatch = undefined;
+      await storage.saveIndex(index);
+    });
   }
   return changed;
 }

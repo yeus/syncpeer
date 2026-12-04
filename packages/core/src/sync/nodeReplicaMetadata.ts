@@ -15,6 +15,26 @@ export function saveSqliteReplicaIndex(storage: Metadata, index: ReplicaIndex) {
   storage.replace("replica", records);
 }
 
+/** Persist only changed file records, the header, and removed paths. */
+export function saveSqliteReplicaIndexDelta(storage: Metadata, index: ReplicaIndex,
+  previous: ReplicaIndex | null): void {
+  const puts: Array<{ id: string; value: Uint8Array }> = [];
+  for (const [name, entry] of Object.entries(index.files)) {
+    if (previous?.files[name] === entry) continue;
+    puts.push({ id: `file/${name}`,
+      value: encodeReplicaIndex({ format: 1, sequence: 0, files: { [name]: entry } }) });
+  }
+  const deletes = previous
+    ? Object.keys(previous.files).filter(name => !(name in index.files)).map(name => `file/${name}`)
+    : [];
+  if (!previous || previous.sequence !== index.sequence ||
+    !isDeepStrictEqual(previous.pending, index.pending) ||
+    !isDeepStrictEqual(previous.pendingBatch, index.pendingBatch)) {
+    puts.push({ id: "header", value: encodeReplicaIndex({ ...index, files: {} }) });
+  }
+  storage.apply("replica", puts, deletes);
+}
+
 export function loadSqliteReplicaIndex(storage: Metadata): ReplicaIndex | null {
   const records = storage.entries("replica");
   if (!records.length) return null;

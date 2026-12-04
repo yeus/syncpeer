@@ -276,6 +276,8 @@ function addDirectoryStats(folder: FolderState, entry: FileEntry): FileEntry {
 }
 
 export class RemoteFs {
+  private readonly downloadConcurrency: number;
+
   private folders: Map<string, FolderState>;
   private requestBlock: (
     folderId: string,
@@ -354,6 +356,7 @@ export class RemoteFs {
     ) => Promise<void>,
     internalFolderIds: ReadonlySet<string> = new Set(),
     coalesceReadRanges = false,
+    downloadConcurrency = DOWNLOAD_BLOCK_CONCURRENCY,
   ) {
     this.folders = folders;
     this.requestBlock = requestBlock;
@@ -368,6 +371,8 @@ export class RemoteFs {
     this.hashBytes = hashBytes;
     this.internalFolderIds = internalFolderIds;
     this.coalesceReadRanges = coalesceReadRanges;
+    this.downloadConcurrency = Number.isSafeInteger(downloadConcurrency) && downloadConcurrency > 0
+      ? downloadConcurrency : DOWNLOAD_BLOCK_CONCURRENCY;
   }
   getRemoteDeviceInfo(): RemoteDeviceInfo | undefined {
     return this.remoteDevice;
@@ -843,7 +848,7 @@ export class RemoteFs {
         false,
         `unhashed:${entry.modifiedMs}:${entry.size}`,
         plan,
-        DOWNLOAD_BLOCK_CONCURRENCY,
+        this.downloadConcurrency,
         (next) => requestWithTemporaryFallback(next.offset, next.size, { signal }),
         sink,
         onProgress,
@@ -865,7 +870,7 @@ export class RemoteFs {
       false,
       fingerprintForBlocks(entry.blocks, totalBytes),
       plan,
-      DOWNLOAD_BLOCK_CONCURRENCY,
+      this.downloadConcurrency,
       (next) => requestWithTemporaryFallback(next.offset, next.size, {
         hash: next.block.hash,
         blockNo: next.blockNo,
@@ -1013,7 +1018,7 @@ export class RemoteFs {
       true,
       fingerprintForBlocks(entry.blocks, entry.size),
       plan,
-      DOWNLOAD_BLOCK_CONCURRENCY,
+      this.downloadConcurrency,
       next => this.readEncryptedBlock(folder.id, resolvedFile!, next.blockNo, signal),
       sink,
       onProgress,

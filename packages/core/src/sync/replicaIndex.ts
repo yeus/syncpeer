@@ -20,10 +20,14 @@ export interface ReplicaIndex {
   sequence: number;
   files: Record<string, { revision: string; info: BepFileInfo; cacheEvicted?: true }>;
   pending?: BepFileInfo;
+  /** Durable intent for a batch of file downloads; recovery reconciles each entry. */
+  pendingBatch?: BepFileInfo[];
 }
 
 export interface ReplicaSource {
   listEntries: () => Promise<ReplicaEntry[]>;
+  /** Targeted revision lookup; falls back to listEntries when a backend cannot stat one path. */
+  statEntry?: (path: string) => Promise<ReplicaEntry | null>;
   readRange: (path: string, offset: number, size: number) => Promise<Uint8Array>;
 }
 
@@ -148,6 +152,7 @@ export async function scanReplicaIndex(
     const previousPaths = [
       ...Object.keys(previous?.files ?? {}),
       ...(previous?.pending ? [previous.pending.name] : []),
+      ...(previous?.pendingBatch ?? []).map(pending => pending.name),
     ].filter(path => !isInternalReplicaPath(path));
     const collisions = uniqueCaseCollisions([
       ...caseCollisionPairs(localPaths),
@@ -164,8 +169,7 @@ export async function scanReplicaIndex(
     if (!isInternalReplicaPath(name)) files[name] = entry;
   }
   let sequence = previous?.sequence ?? 0;
-  const pending = previous?.pending;
-  if (pending) {
+  const reconcilePending = async (pending: BepFileInfo) => {
     assertReplicaPath(pending.name);
     if (isInternalReplicaPath(pending.name)) throw new Error("Internal replica path in pending update.");
     const entry = entries.get(pending.name);
@@ -182,7 +186,9 @@ export async function scanReplicaIndex(
       }
     }
     if (matches) files[pending.name] = { revision: entry?.revision ?? "deleted", info: { ...pending, sequence: ++sequence } };
-  }
+  };
+  if (previous?.pending) await reconcilePending(previous.pending);
+  for (const pending of previous?.pendingBatch ?? []) await reconcilePending(pending);
   for (const [name, entry] of entries) {
     const old = files[name];
     // A durable cache-only withdrawal must not be interpreted as an external

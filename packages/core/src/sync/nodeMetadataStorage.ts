@@ -29,12 +29,29 @@ export async function createNodeMetadataStorage(rootPath: string, stateRoot = st
   const initialized = path.join(directory, "initialized");
   const schema = readFileSync(new URL("../../sqlite/metadata.sql", import.meta.url), "utf8");
   const identity = rootIdentity(root);
-  const withDatabase = <T>(operation: (db: DatabaseSync) => T): T => {
+  const validate = () => {
     if (rootIdentity(root) !== identity) throw new Error("Selected folder identity changed; storage was replaced.");
     if (existsSync(initialized) && !existsSync(databasePath)) throw new Error("Synchronization database missing; restore a backup before continuing.");
     for (const file of [directory, databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
       if (existsSync(file) && lstatSync(file).isSymbolicLink()) throw new Error("Metadata storage refuses symlinks.");
     }
+  };
+  let connection: DatabaseSync | null = null;
+  let connectionIdentity: string | null = null;
+  const openDatabase = (): DatabaseSync => {
+    validate();
+    let currentIdentity: string | null = null;
+    try {
+      const info = lstatSync(databasePath, { bigint: true });
+      if (info.isSymbolicLink()) throw new Error("Metadata storage refuses symlinks.");
+      currentIdentity = `${info.dev}:${info.ino}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (connection && connectionIdentity === currentIdentity) return connection;
+    connection?.close();
+    connection = null;
+    connectionIdentity = null;
     const db = new DatabaseSync(databasePath);
     try {
       chmodSync(databasePath, 0o600);
@@ -52,9 +69,16 @@ export async function createNodeMetadataStorage(rootPath: string, stateRoot = st
         if (existsSync(initialized)) throw new Error("Synchronization root identity missing; restore a backup.");
         db.prepare("INSERT INTO records(namespace, id, value, modified_ms) VALUES ('system', 'root', ?, 0)").run(new TextEncoder().encode(identity));
       }
-      return operation(db);
-    } finally { db.close(); }
+      const opened = lstatSync(databasePath, { bigint: true });
+      connectionIdentity = `${opened.dev}:${opened.ino}`;
+      connection = db;
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   };
+  const withDatabase = <T>(operation: (db: DatabaseSync) => T): T => operation(openDatabase());
   withDatabase(db => {
     if (db.prepare("PRAGMA quick_check").get()!.quick_check !== "ok") throw new Error("Synchronization database failed integrity validation.");
   });
@@ -66,10 +90,25 @@ export async function createNodeMetadataStorage(rootPath: string, stateRoot = st
     entries: (namespace: string): { id: string; value: Uint8Array }[] => withDatabase(db =>
       db.prepare("SELECT id, value FROM records WHERE namespace = ? AND deleted = 0 ORDER BY id").all(namespace)
         .map(row => ({ id: String(row.id), value: new Uint8Array(row.value as Uint8Array) }))),
+    /** Upsert only changed records and tombstone only removed ids in one transaction. */
+    apply: (namespace: string, puts: readonly { id: string; value: Uint8Array }[], deletes: readonly string[]) => withDatabase(db => {
+      if (puts.length === 0 && deletes.length === 0) return;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const put = db.prepare(`INSERT INTO records(namespace, id, value, modified_ms) VALUES (?, ?, ?, ?)
+          ON CONFLICT(namespace, id) DO UPDATE SET value = excluded.value, revision = records.revision + 1,
+          modified_ms = excluded.modified_ms, deleted = 0 WHERE records.value != excluded.value OR records.deleted != 0`);
+        for (const record of puts) put.run(namespace, record.id, record.value, Date.now());
+        const remove = db.prepare("UPDATE records SET value = zeroblob(0), deleted = 1, revision = revision + 1 WHERE namespace = ? AND id = ? AND deleted = 0");
+        for (const id of deletes) remove.run(namespace, id);
+        db.exec("COMMIT");
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+    }),
     replace: (namespace: string, records: readonly { id: string; value: Uint8Array }[]) => withDatabase(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
-        db.exec("CREATE TEMP TABLE incoming (id TEXT PRIMARY KEY)");
+        db.exec("CREATE TEMP TABLE IF NOT EXISTS incoming (id TEXT PRIMARY KEY)");
+        db.exec("DELETE FROM incoming");
         const mark = db.prepare("INSERT INTO incoming(id) VALUES (?)");
         const put = db.prepare(`INSERT INTO records(namespace, id, value, modified_ms) VALUES (?, ?, ?, ?)
           ON CONFLICT(namespace, id) DO UPDATE SET value = excluded.value, revision = records.revision + 1,

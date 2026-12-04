@@ -48,6 +48,7 @@ export function createDirectoryReplicaStorage(bytes: ReplicaByteStorage, options
     withLock: operation => options.withLock(async () => { await options.checkHealth(); return operation(); }),
     loadIndex: options.loadIndex,
     saveIndex: index => inspect(() => options.saveIndex(index)),
+    statEntry: path => inspect(() => bytes.stat(path)),
     listEntries: () => inspect(async () => {
       const entries = await bytes.listEntries();
       const previous = await options.loadIndex();

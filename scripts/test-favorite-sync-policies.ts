@@ -105,6 +105,33 @@ test("marking an uncached file favorite immediately downloads it", async () => {
   assert.equal(state.favorites.cachedFileKeys.has("fixture-folder:favorite.txt"), true);
 });
 
+test("desktop whole-folder sync downloads content without any favorite", async () => {
+  const state = createInitialState(null);
+  state.ui.isAppVisible = true;
+  state.session.isConnected = true;
+  state.favorites.items = [];
+  state.favorites.wholeFolderSyncIds = new Set(["fixture-folder"]);
+  const events: string[] = [];
+  state.session.remoteFs = {
+    readDir: async (_folderId: string, path: string) => path === ""
+      ? [{ name: "whole.txt", path: "whole.txt", type: "file" as const, size: 4, modifiedMs: 10 }]
+      : [],
+    readFileFully: async () => { events.push("download"); return Uint8Array.of(1, 2, 3, 4); },
+  } as unknown as NonNullable<typeof state.session.remoteFs>;
+  const client = {
+    listCachedFiles: async () => [],
+    cacheFile: async () => { events.push("cache"); },
+  } as unknown as Parameters<typeof createStarredActions>[0]["client"];
+  const starred = createStarredActions({
+    state, client,
+    transfers: { begin: async () => undefined, update: () => undefined, finish: async () => undefined } as unknown as Parameters<typeof createStarredActions>[0]["transfers"],
+  });
+
+  await starred.syncStarredFiles();
+
+  assert.deepEqual(events, ["download", "cache"]);
+});
+
 test("uses native cached digests to accept remote-only updates without reading unchanged local content", async () => {
   const state = createInitialState(null);
   state.ui.isAppVisible = true;

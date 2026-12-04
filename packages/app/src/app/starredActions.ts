@@ -7,6 +7,7 @@ import {
   type FavoriteRecord,
   type FileDownloadSink,
   type FileEntry,
+  folderSyncSelection,
   normalizePath,
   type SyncpeerBrowserClient,
 } from "@syncpeer/core/browser";
@@ -83,7 +84,7 @@ class StarredSyncRun {
     if (!this.state.session.isConnected || !this.state.session.remoteFs) return;
     if (this.state.session.isConnecting || this.state.session.isRefreshing ||
       this.state.session.isLoadingDirectory) return;
-    if (this.state.favorites.items.length === 0) return;
+    if (this.selectedFolderIds().length === 0) return;
 
     this.state.sync.isSyncingStarredFiles = true;
     this.startedAtMs = Date.now();
@@ -106,14 +107,36 @@ class StarredSyncRun {
     }
   }
 
+  /** Folders this device mirrors on desktop/web: explicit favorites, whole-folder
+   * choices, and native directories. Pausing a folder is the only off-switch. */
+  private selectedFolderIds(): string[] {
+    const { items, pausedFolderIds, wholeFolderSyncIds } = this.state.favorites;
+    const nativeFolderIds = this.state.localFolders
+      .filter(folder => folder.storageBackend === "native")
+      .map(folder => folder.id);
+    return [...new Set([...items.map(item => item.folderId), ...wholeFolderSyncIds, ...nativeFolderIds])]
+      .filter(folderId => !pausedFolderIds.has(folderId));
+  }
+
   private async prepare(): Promise<void> {
-    const folderIds = [...new Set(this.state.favorites.items.map(item => item.folderId))]
-      .filter(folderId => !this.state.favorites.pausedFolderIds.has(folderId));
-    const activeFolderIds = new Set(folderIds);
-    const nestedFiles = (await Promise.all(folderIds.map(async folderId =>
+    const storageBackends = new Map(this.state.localFolders
+      .map(folder => [folder.id, folder.storageBackend] as const));
+    const selections = this.selectedFolderIds().map(folderId => ({
+      folderId,
+      selection: folderSyncSelection(
+        folderId,
+        {
+          favorites: this.state.favorites.items.filter(item => item.folderId === folderId),
+          sync: this.state.favorites.wholeFolderSyncIds.has(folderId) ? "whole-folder" as const : undefined,
+        },
+        storageBackends.get(folderId),
+      ),
+    }));
+    if (selections.length === 0) return;
+    const nestedFiles = (await Promise.all(selections.map(async ({ folderId, selection }) =>
       (await collectFavoriteFiles({
         folderId,
-        favorites: this.state.favorites.items,
+        favorites: selection,
         exclusions: this.state.favorites.exclusions,
         patterns: this.state.favorites.ignorePatternsByFolder[folderId],
         readDir: path => this.remoteFs.readDir(folderId, path),
@@ -121,7 +144,7 @@ class StarredSyncRun {
     this.nestedByKey = new Map(nestedFiles.map(({ folderId, file }) =>
       [`${folderId}:${normalizePath(file.path)}`, file]));
     this.starredFiles = [...new Map([
-      ...this.state.favorites.items.filter(item => item.kind === "file" && activeFolderIds.has(item.folderId)),
+      ...selections.flatMap(({ selection }) => selection.filter(item => item.kind === "file")),
       ...nestedFiles.map(({ folderId, file }) => ({ key: `file:${file.path}`, folderId,
         path: file.path, name: file.name, kind: "file" as const })),
     ].map(item => [`${item.folderId}:${item.path}`, item])).values()];

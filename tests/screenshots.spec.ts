@@ -29,7 +29,7 @@ for (const { screen, expected } of screens) {
       await expect(page.getByTestId("folder-root-photos")).toBeVisible();
     } else {
       await expect(page.getByTestId("folder-entry-weekend.mov")).toBeInViewport();
-      await expect(page.getByRole("progressbar", { name: "Download progress" }))
+      await expect(page.getByRole("progressbar", { name: "Transfer progress" }))
         .toHaveAttribute("aria-valuenow", "68");
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

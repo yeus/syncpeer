@@ -4,6 +4,8 @@ import { remoteFavoriteNeedsDownload } from "../packages/app/src/app/favoriteSyn
 import { createInitialState } from "../packages/app/src/app/state.ts";
 import { createDirectoryActions } from "../packages/app/src/app/directoryActions.ts";
 import { createStarredActions } from "../packages/app/src/app/starredActions.ts";
+import { folderSyncStatus, syncOverview } from "../packages/app/src/lib/folderSyncStatus.ts";
+import type { FavoriteSyncSummary } from "../packages/core/src/sync/documentFavoriteState.ts";
 
 test("keeps experimental PIM synchronization disabled by default", () => {
   assert.equal(createInitialState(null).pim.enabled, false);
@@ -130,6 +132,35 @@ test("desktop whole-folder sync downloads content without any favorite", async (
   await starred.syncStarredFiles();
 
   assert.deepEqual(events, ["download", "cache"]);
+  assert.equal(state.sync.folderSummaries["fixture-folder"]?.phase, "synced");
+  assert.equal(state.sync.folderSummaries["fixture-folder"]?.pending, 0);
+  assert.equal(state.sync.folderSummaries["fixture-folder"]?.problems, 0);
+});
+
+test("desktop sync marks a folder that needs attention", async () => {
+  const state = createInitialState(null);
+  state.ui.isAppVisible = true;
+  state.session.isConnected = true;
+  state.favorites.items = [{ key: "file:favorite.txt", folderId: "folder",
+    path: "favorite.txt", name: "favorite.txt", kind: "file" }];
+  state.session.remoteFs = {
+    readDir: async () => [{ name: "favorite.txt", path: "favorite.txt", type: "file", size: 4, modifiedMs: 10 }],
+  } as unknown as NonNullable<typeof state.session.remoteFs>;
+  const client = {
+    listCachedFiles: async () => [{ key: "folder:favorite.txt", folderId: "folder",
+      path: "favorite.txt", name: "favorite.txt", sizeBytes: 4, cachedAtMs: 10,
+      syncBaselineRequired: true }],
+  } as unknown as Parameters<typeof createStarredActions>[0]["client"];
+  const starred = createStarredActions({
+    state, client,
+    transfers: { begin: async () => undefined, update: () => undefined, finish: async () => undefined } as unknown as Parameters<typeof createStarredActions>[0]["transfers"],
+  });
+
+  await starred.syncStarredFiles();
+
+  assert.equal(state.sync.folderSummaries.folder?.phase, "attention");
+  assert.equal(state.sync.folderSummaries.folder?.problems, 1);
+  assert.match(state.ui.recentError ?? "", /verified remote baseline/i);
 });
 
 test("uses native cached digests to accept remote-only updates without reading unchanged local content", async () => {
@@ -276,4 +307,54 @@ test("Android retry and conflict-resolution actions delegate without a second We
   await actions.resolveFavoriteConflict({ folderId: "folder", path: "keepass.kdbx" }, "keep-remote");
   assert.deepEqual(calls, ["native-retry", "native-status", "native-resolution", "native-status"]);
   assert.equal(state.sync.isSyncingStarredFiles, false);
+});
+
+const summary = (overrides: Partial<FavoriteSyncSummary> = {}): FavoriteSyncSummary =>
+  ({ phase: "synced", pending: 0, problems: 0, checkedAtMs: 1000, ...overrides });
+const connectedFolder = { paused: false, locked: false, connected: true };
+
+test("labels every folder sync state for the folder list", () => {
+  assert.deepEqual(folderSyncStatus(undefined, connectedFolder), { label: "Not checked yet", tone: "muted" });
+  assert.deepEqual(folderSyncStatus(summary(), connectedFolder), { label: "Up to date", tone: "success" });
+  assert.deepEqual(folderSyncStatus(summary({ pending: 12 }), connectedFolder),
+    { label: "12 to sync", tone: "active" });
+  assert.deepEqual(folderSyncStatus(summary({ phase: "syncing", pending: 12 }), connectedFolder),
+    { label: "Syncing · 12 left", tone: "active" });
+  assert.deepEqual(folderSyncStatus(summary({ problems: 2, phase: "attention" }), connectedFolder),
+    { label: "2 need attention", tone: "attention" });
+  assert.deepEqual(folderSyncStatus(summary({ problems: 1, phase: "attention" }), connectedFolder),
+    { label: "1 needs attention", tone: "attention" });
+  assert.deepEqual(folderSyncStatus(summary({ phase: "attention" }), connectedFolder),
+    { label: "Needs attention", tone: "attention" });
+  assert.deepEqual(folderSyncStatus(summary({ phase: "waiting" }), connectedFolder),
+    { label: "Waiting for peer", tone: "muted" });
+  assert.deepEqual(folderSyncStatus(summary({ phase: "checking" }), connectedFolder),
+    { label: "Not checked yet", tone: "muted" });
+  assert.deepEqual(folderSyncStatus(summary(), { ...connectedFolder, paused: true }),
+    { label: "Paused", tone: "muted" });
+  assert.deepEqual(folderSyncStatus(summary(), { ...connectedFolder, locked: true }),
+    { label: "Not checked yet", tone: "muted" });
+  assert.deepEqual(folderSyncStatus(summary(), { ...connectedFolder, connected: false }),
+    { label: "Waiting for peer", tone: "muted" });
+});
+
+test("shows a busy-only sync overview in the header", () => {
+  assert.equal(syncOverview({}, null), null);
+  assert.equal(syncOverview({ a: summary(), b: summary() }, null), null);
+  assert.deepEqual(syncOverview({ a: summary({ phase: "syncing", pending: 10 }),
+    b: summary({ phase: "syncing", pending: 5 }) }, null),
+    { text: "Syncing 2 folders · 15 files left", percent: null, tone: "active" });
+  assert.deepEqual(syncOverview({ a: summary({ pending: 1 }) }, null),
+    { text: "Syncing 1 folder · 1 file left", percent: null, tone: "active" });
+  assert.deepEqual(syncOverview({ a: summary({ phase: "attention", problems: 2 }) }, null),
+    { text: "2 files need attention", percent: null, tone: "attention" });
+  assert.deepEqual(syncOverview({ a: summary({ phase: "attention", problems: 1 }) }, null),
+    { text: "1 file needs attention", percent: null, tone: "attention" });
+  assert.deepEqual(syncOverview({ a: summary({ phase: "waiting" }) }, null),
+    { text: "1 folder is waiting for a peer", percent: null, tone: "muted" });
+  assert.deepEqual(syncOverview({ a: summary({ phase: "waiting" }), b: summary({ phase: "waiting" }) }, null),
+    { text: "2 folders are waiting for a peer", percent: null, tone: "muted" });
+  assert.deepEqual(syncOverview({ a: summary({ phase: "syncing", pending: 4 }) },
+    { label: "2 downloads: 40%", percent: 40 }),
+    { text: "2 downloads: 40%", percent: 40, tone: "active" });
 });

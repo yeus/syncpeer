@@ -140,6 +140,7 @@ export { SERVICE_PROTOCOL_VERSION, parseServiceCommand, parseServiceResponse,
   serviceCommandSchema, downloadFrameSchema, uploadFrameSchema } from "./sync/serviceProtocol.js";
 export type { ServiceCommand } from "./sync/serviceProtocol.js";
 export type { ServiceSessionPhase, ServiceSessionStatusEvent } from "./sync/serviceSessionStatus.js";
+export type { FavoriteSyncSummary, FavoriteSyncSummaryPhase } from "./sync/documentFavoriteState.js";
 export type {
   DownloadCheckpoint,
   FileDownloadMetadata,

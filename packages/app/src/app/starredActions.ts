@@ -5,6 +5,7 @@ import {
   cachedFileKey,
   type CachedFileRecord,
   type FavoriteRecord,
+  type FavoriteSyncSummaryPhase,
   type FileDownloadSink,
   type FileEntry,
   folderSyncSelection,
@@ -68,6 +69,8 @@ class StarredSyncRun {
   private nativeDigestByKey = new Map<string, string | null>();
   private dirCache = new Map<string, FileEntry[]>();
   private readonly syncController = new AbortController();
+  private readonly pendingByFolder = new Map<string, number>();
+  private readonly problemsByFolder = new Map<string, number>();
   private uploaded = 0;
   private downloaded = 0;
   private startedAtMs = 0;
@@ -93,7 +96,13 @@ class StarredSyncRun {
       await this.prepare();
       for (const favorite of this.starredFiles) {
         if (this.syncController.signal.aborted) break;
-        await this.syncOne(favorite);
+        try {
+          await this.syncOne(favorite);
+          this.completeTarget(favorite.folderId, false);
+        } catch (error) {
+          this.completeTarget(favorite.folderId, true);
+          throw error;
+        }
       }
       this.logSummary();
     } catch (error) {
@@ -103,7 +112,45 @@ class StarredSyncRun {
         });
       }
     } finally {
+      this.markPendingWaiting();
       this.state.sync.isSyncingStarredFiles = false;
+    }
+  }
+
+  /** Desktop estimate: every selected target counts until its own attempt ends. */
+  private resetFolderSummaries(): void {
+    const counts = new Map<string, number>();
+    for (const target of this.starredFiles) {
+      counts.set(target.folderId, (counts.get(target.folderId) ?? 0) + 1);
+    }
+    for (const folderId of this.selectedFolderIds()) {
+      const pending = counts.get(folderId) ?? 0;
+      this.pendingByFolder.set(folderId, pending);
+      this.problemsByFolder.set(folderId, 0);
+      this.writeFolderSummary(folderId, pending > 0 ? "syncing" : "synced");
+    }
+  }
+
+  private writeFolderSummary(folderId: string, phase: FavoriteSyncSummaryPhase): void {
+    this.state.sync.folderSummaries[folderId] = { phase,
+      pending: this.pendingByFolder.get(folderId) ?? 0,
+      problems: this.problemsByFolder.get(folderId) ?? 0,
+      checkedAtMs: Date.now() };
+  }
+
+  private completeTarget(folderId: string, problem: boolean): void {
+    this.pendingByFolder.set(folderId, Math.max(0, (this.pendingByFolder.get(folderId) ?? 1) - 1));
+    if (problem) this.problemsByFolder.set(folderId, (this.problemsByFolder.get(folderId) ?? 0) + 1);
+    const problems = this.problemsByFolder.get(folderId) ?? 0;
+    const pending = this.pendingByFolder.get(folderId) ?? 0;
+    this.writeFolderSummary(folderId, problems > 0 ? "attention" : pending > 0 ? "syncing" : "synced");
+  }
+
+  /** A run that stopped early leaves real work; say so instead of showing progress forever. */
+  private markPendingWaiting(): void {
+    for (const [folderId, pending] of this.pendingByFolder) {
+      if (pending <= 0 || (this.problemsByFolder.get(folderId) ?? 0) > 0) continue;
+      this.writeFolderSummary(folderId, "waiting");
     }
   }
 
@@ -148,6 +195,7 @@ class StarredSyncRun {
       ...nestedFiles.map(({ folderId, file }) => ({ key: `file:${file.path}`, folderId,
         path: file.path, name: file.name, kind: "file" as const })),
     ].map(item => [`${item.folderId}:${item.path}`, item])).values()];
+    this.resetFolderSummaries();
     if (this.starredFiles.length === 0) return;
     await this.loadCache();
   }
@@ -533,9 +581,16 @@ const syncStarredFiles = async (args: StarredActionArgs): Promise<void> => {
 
 const loadFavoriteSyncStates = async ({ state, client, androidServiceOwned }: StarredActionArgs) => {
   if (!client.listFavoriteSyncStates) return;
-  const folderIds = [...new Set(state.favorites.items.map(item => item.folderId))];
+  const folderIds = [...new Set([
+    ...state.favorites.items.map(item => item.folderId),
+    ...state.favorites.wholeFolderSyncIds,
+    ...state.localFolders
+      .filter(folder => folder.downloads === true || folder.storageBackend === "native")
+      .map(folder => folder.id),
+  ])];
   if (folderIds.length === 0) {
     state.sync.favoriteSyncStates = {};
+    state.sync.folderSummaries = {};
     return;
   }
   state.sync.isLoadingFavoriteSyncStates = true;
@@ -543,6 +598,8 @@ const loadFavoriteSyncStates = async ({ state, client, androidServiceOwned }: St
     const states = await client.listFavoriteSyncStates(folderIds);
     state.sync.favoriteSyncStates = Object.fromEntries(states.flatMap(snapshot =>
       snapshot.entries.map(entry => [`${snapshot.folderId}:${entry.path}`, entry])));
+    state.sync.folderSummaries = Object.fromEntries(states.flatMap(snapshot =>
+      snapshot.summary ? [[snapshot.folderId, snapshot.summary]] : []));
     // Native service downloads do not use the UI transfer tracker. Refresh
     // the cached badges for favorites even when their directory isn't open.
     if (androidServiceOwned) {

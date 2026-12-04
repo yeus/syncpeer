@@ -27,6 +27,7 @@ import {
   type FileEntry,
   type FileEntrySortMode,
   type FolderInfo,
+  type FavoriteSyncSummary,
   type FolderSyncState,
   type RemoteDeviceInfo,
   type RemoteFsLike,
@@ -506,6 +507,8 @@ export const createInitialState = (persisted = loadPersistedState()) => {
         resolution?: "keep-local" | "keep-remote";
       }>,
       isLoadingFavoriteSyncStates: false,
+      /** Folder-level service or desktop summaries, keyed by folder ID. */
+      folderSummaries: {} as Record<string, FavoriteSyncSummary>,
       isRetryingFavorite: false,
       isResolvingFavorite: false,
     },

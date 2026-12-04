@@ -11,6 +11,7 @@
     observePeer,
     isValidSyncthingDeviceId,
     normalizeDeviceId,
+    parseServiceSessionStatusEvent,
     type UiLogEntry,
   } from "@syncpeer/core/browser";
   import { sanitizeDiagnosticText } from "../../shared/modules/diagnosticSanitizer.ts";
@@ -330,6 +331,23 @@
     } : undefined,
     logFile,
   });
+  // Android's service owns background sync. Refresh folder summaries while a
+  // pass reports progress, at most every 2 s, plus once when it ends.
+  let summaryRefreshAtMs = 0;
+  let unsubscribeServiceStatus: (() => void) | undefined;
+  const refreshSummariesFromService = (stage: string) => {
+    const finished = stage === "complete" || stage === "completed" || stage === "failed";
+    const now = Date.now();
+    if (!finished && now - summaryRefreshAtMs < 2000) return;
+    summaryRefreshAtMs = now;
+    void baseActions.loadFavoriteSyncStates();
+  };
+  if (platformAdapter.subscribeServiceSessionEvents) {
+    void platformAdapter.subscribeServiceSessionEvents(value => {
+      const event = parseServiceSessionStatusEvent(value);
+      if (event?.sync) refreshSummariesFromService(event.sync.stage);
+    }).then(cleanup => { unsubscribeServiceStatus = cleanup; }, () => undefined);
+  }
   const actions = createNavigableAppActions({
     state: app,
     actions: baseActions,
@@ -584,6 +602,7 @@
       localDiscoveryTimer = null;
     }
     stopLogObserver();
+    unsubscribeServiceStatus?.();
     logHistory?.dispose();
     encryptedUiState.cancelPendingSave();
     unsubscribe();

@@ -97,6 +97,8 @@ export const safeNativeDocumentQueueDiagnostic = (details?: Record<string, unkno
   const waitMs = details?.waitMs;
   if (typeof waitMs !== "number" || !Number.isSafeInteger(waitMs) ||
     waitMs < 0 || waitMs > 86_400_000) return null;
-  return { operation: operationName(details?.operation),
+  // "operation" is the storage-request verb on the native port; keep the
+  // waiting document command under its own key so it cannot overwrite it.
+  return { waitingOperation: operationName(details?.operation),
     holder: operationName(details?.holder), waitMs };
 };

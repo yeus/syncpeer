@@ -147,12 +147,12 @@ test("document queue diagnostics keep only fixed operation names and bounded wai
   assert.deepEqual(safeNativeDocumentQueueDiagnostic({
     operation: "setVisibleFolders", holder: "favoriteSync", waitMs: 130433,
     path: "/home/private/notes.txt", deviceId: "TOPSECRETDEVICEID",
-  }), { operation: "setVisibleFolders", holder: "favoriteSync", waitMs: 130433 });
+  }), { waitingOperation: "setVisibleFolders", holder: "favoriteSync", waitMs: 130433 });
   assert.deepEqual(safeNativeDocumentQueueDiagnostic({ operation: "saveUiState", waitMs: 9000 }),
-    { operation: "saveUiState", holder: "other", waitMs: 9000 });
+    { waitingOperation: "saveUiState", holder: "other", waitMs: 9000 });
   assert.equal(safeNativeDocumentQueueDiagnostic({ operation: "saveUiState" }), null);
   assert.equal(safeNativeDocumentQueueDiagnostic({ operation: "saveUiState", waitMs: -1 }), null);
   assert.equal(safeNativeDocumentQueueDiagnostic({ operation: "saveUiState", waitMs: 86_400_001 }), null);
   assert.deepEqual(safeNativeDocumentQueueDiagnostic({ operation: "bad/path", holder: "x y", waitMs: 5001 }),
-    { operation: "other", holder: "other", waitMs: 5001 });
+    { waitingOperation: "other", holder: "other", waitMs: 5001 });
 });

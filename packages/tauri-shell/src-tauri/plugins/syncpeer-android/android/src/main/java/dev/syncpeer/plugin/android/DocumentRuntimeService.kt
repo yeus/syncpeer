@@ -1826,7 +1826,9 @@ class DocumentRuntimeService : Service() {
         return reply.put("result", JSONObject.NULL).toString()
       }
       if (event == "document.command.queue_wait") {
-        val operation = request.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other"
+        val operation = request.optString("waitingOperation").takeIf {
+          it.matches(Regex("[A-Za-z]{1,48}"))
+        } ?: "other"
         val holder = request.optString("holder").takeIf {
           it == "none" || it.matches(Regex("[A-Za-z]{1,48}"))
         } ?: "none"

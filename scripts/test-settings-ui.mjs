@@ -94,6 +94,16 @@ async function runSettingsUiTest(browser) {
   await clickText("Hide Restore");
   await back();
   console.log("Passed: device identity backup secrets are hidden by default and revealable.");
+  await click("[data-testid='busy-header-fixture']");
+  await waitFor("[data-testid='header-transfer'] button.transfer-open");
+  assert.match(await browser.execute(() =>
+    document.querySelector("[data-testid='header-transfer'] button.transfer-open")?.textContent ?? ""),
+  /Syncing 1 folder · 3 files left/);
+  assert.equal(await browser.$("[data-testid='header-transfer'] [role='progressbar']").isExisting(), false,
+    "A count-based sync summary has no byte percentage");
+  await click("[data-testid='idle-header-fixture']");
+  await browser.$("[data-testid='header-transfer']").waitForExist({ reverse: true });
+  console.log("Passed: the header shows a busy sync summary only while sync is active.");
   assert.equal(await browser.$("[data-testid='folder-password-photos']").isExisting(), false);
   assert.equal(await browser.$("[aria-label='Forget saved folder password']").isExisting(), false);
   await click("[data-testid='case-warning-fixture']");
@@ -397,7 +407,9 @@ async function runSettingsUiTest(browser) {
   assert.equal(await browser.$("[data-testid='view-mode-compact']").getAttribute("aria-pressed"), "true");
   assert.ok(await rowHeight() < listHeight, "Compact rows are shorter than the default list rows");
   await click("[data-testid='view-mode-list']");
-  console.log("Passed: root folders toggle whole-folder sync and switch to a compact list.");
+  assert.match(await browser.$("[data-testid='folder-sync-status-photos']").getText(), /3 to sync/);
+  assert.match(await browser.$("[data-testid='folder-sync-status-music']").getText(), /Not checked yet/);
+  console.log("Passed: root folders toggle whole-folder sync, show their own sync summary and switch to a compact list.");
 
   await browser.setWindowSize(390, 680);
   await click("[data-testid='onboarding-fixture']");

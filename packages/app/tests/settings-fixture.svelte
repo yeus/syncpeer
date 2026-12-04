@@ -15,8 +15,12 @@
   import type { SettingsSection } from "../src/app/settingsSections.ts";
   import FileSystemListItem from "../src/components/FileSystemListItem.svelte";
   import FoldersTab from "../src/components/FoldersTab.svelte";
+  import { syncOverview } from "../src/lib/folderSyncStatus.ts";
+  import type { FavoriteSyncSummary } from "../../core/src/sync/documentFavoriteState.ts";
 
   let app = $state(createInitialState(null));
+  let headerSummaries = $state<Record<string, FavoriteSyncSummary>>({});
+  const headerOverview = $derived(syncOverview(headerSummaries, null));
   let page = $state("main"), phase = $state("unlocked");
   let section = $state<SettingsSection>("personal-space"), fromOverview = $state(false);
   let directoryPath = $state("");
@@ -121,7 +125,12 @@
 <button data-testid="browser-fixture" onclick={() => { managedStorage = false; }}>Browser fixture</button>
 <button data-testid="folder-list-fixture" onclick={() => {
   app.session.isConnected = true; app.session.currentFolderId = ""; page = "folders";
+  app.sync.folderSummaries = { photos: { phase: "checking", pending: 3, problems: 0, checkedAtMs: 1 } };
 }}>Folder list fixture</button>
+<button data-testid="busy-header-fixture" onclick={() => {
+  headerSummaries = { photos: { phase: "syncing", pending: 3, problems: 0, checkedAtMs: 1 } };
+}}>Busy header fixture</button>
+<button data-testid="idle-header-fixture" onclick={() => { headerSummaries = {}; }}>Idle header fixture</button>
 <button data-testid="onboarding-fixture" onclick={() => { page = "onboarding"; }}>Onboarding fixture</button>
 <button data-testid="break-generation-logger-fixture" onclick={() => { generationLoggerBroken = true; }}>Break diagnostic logger</button>
 <button data-testid="reset-local-name-fixture" onclick={() => {
@@ -137,7 +146,9 @@
   <DeviceNameOnboarding suggestedName="synthetic-device"
     onSave={name => { app.connection.deviceName = name; app.ui.deviceNameConfirmed = true; }} />
 {:else if page === "main"}
-  <AppHeader phase="idle" connected={false} paused={false} expanded={false} onToggleDetails={() => {}} onOpenSettings={() => openSettings("overview")} />
+  <AppHeader phase="idle" connected={false} paused={false} expanded={false}
+    transferSummary={headerOverview?.text ?? ""} transferPercent={headerOverview?.percent ?? null}
+    onToggleDetails={() => {}} onOpenSettings={() => openSettings("overview")} onOpenTransfer={() => {}} />
   <DeviceTab {app} advertisedDevices={[]} advertisedFolders={[]}
     isSavedDeviceAwaitingRemoteApproval={() => false} isLanDiscoveredDevice={() => false}
     onUseSavedDevice={() => {}} onConnectDirectTcp={async () => {}} onDiscoverDevices={async () => {}}
@@ -153,7 +164,7 @@
   <ul><FileSystemListItem item={{ kind: "root-folder", folderId: "photos", name: "Photos", readOnly: false,
     encrypted: true, lockLabel: folderLocked ? "locked" : "unlocked", passwordError: "", locked: folderLocked,
     wholeFolderSync: folderLocalDirectory, hasCachedRoot: false, localDirectory: folderLocalDirectory,
-    statsText: "synthetic folder" }} isOpeningCachedFile={false}
+    syncStatus: { label: "Up to date", tone: "success" }, statsText: "synthetic folder" }} isOpeningCachedFile={false}
     isRemovingCachedFile={false} isClearingCache={false}
     onOpenFolderRoot={id => { selectedFolderId = id; page = "folder"; }}
     onOpenFolderSettings={id => { selectedFolderId = id; page = "folder"; }} /></ul>

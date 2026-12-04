@@ -8,6 +8,7 @@
     FileEntrySortMode,
   } from "@syncpeer/core/browser";
   import { activeDownloadForFile, folderUnlockError, type AppState } from "../app/state.ts";
+  import { folderSyncStatus } from "../lib/folderSyncStatus.ts";
   import { directoryPlaceholder, folderRootEmptyNotice, shouldRenderFolderRootList } from "../app/connectionNotices.ts";
   import LayoutGrid from "lucide-svelte/icons/layout-grid";
   import List from "lucide-svelte/icons/list";
@@ -184,6 +185,11 @@
         localDirectory: isLocalDirectory(folder.id),
         wholeFolderSync: isLocalDirectory(folder.id) || app.favorites.wholeFolderSyncIds.has(folder.id),
         hasCachedRoot: app.favorites.cachedFileKeys.has(`${folder.id}:`),
+        syncStatus: folderSyncStatus(app.sync.folderSummaries[folder.id], {
+          paused: app.favorites.pausedFolderIds.has(folder.id),
+          locked: isFolderLocked(folder.id),
+          connected: app.session.isConnected,
+        }),
         statsText: folderStatsText(folder.stats),
       }),
     ),
@@ -197,6 +203,11 @@
     canBrowseLocally: true, wholeFolderSync: false, localOnly: true,
     localDirectory: isLocalDirectory(folder.id),
     hasCachedRoot: app.favorites.cachedFileKeys.has(`${folder.id}:`),
+    syncStatus: folderSyncStatus(app.sync.folderSummaries[folder.id], {
+      paused: app.favorites.pausedFolderIds.has(folder.id),
+      locked: isFolderLocked(folder.id),
+      connected: app.session.isConnected,
+    }),
     statsText: folderStatsText(folder.stats),
   })));
   let showLocalCopies = $state(false);

@@ -15,13 +15,16 @@
     transferSummary?: string;
     transferNotice?: string;
     updatedAt?: string;
-    transferPercent?: number;
+    /** Null when the transfer has no known percentage (sync counts are not bytes). */
+    transferPercent?: number | null;
     onToggleDetails: () => void;
     onOpenSettings?: () => void;
+    onOpenTransfer?: () => void;
   }
 
   let { phase, connected, peerPhase = null, peerError = null, paused, expanded,
-    transferSummary = "", transferNotice = "", transferPercent = 0, updatedAt = "", onToggleDetails, onOpenSettings }: Props = $props();
+    transferSummary = "", transferNotice = "", transferPercent = 0, updatedAt = "",
+    onToggleDetails, onOpenSettings, onOpenTransfer }: Props = $props();
 
   let label = $derived.by(() => connectionStatusLabel({ phase, connected, peerPhase, paused }));
 
@@ -58,11 +61,16 @@
   {#if updatedAt}<div class="header-updated" data-testid="header-updated">Updated {updatedAt}</div>{/if}
   {#if transferSummary || transferNotice}
     <div class="header-transfer" data-testid="header-transfer">
-      <div class="transfer-text" role="status" title={transferSummary || transferNotice}>
-        {transferSummary || transferNotice}
-      </div>
-      {#if transferSummary}
-        <div class="transfer-track" role="progressbar" aria-label="Download progress"
+      {#if onOpenTransfer}
+        <button type="button" class="transfer-text transfer-open" title={transferSummary || transferNotice}
+          onclick={onOpenTransfer}>{transferSummary || transferNotice}</button>
+      {:else}
+        <div class="transfer-text" role="status" title={transferSummary || transferNotice}>
+          {transferSummary || transferNotice}
+        </div>
+      {/if}
+      {#if transferSummary && typeof transferPercent === "number"}
+        <div class="transfer-track" role="progressbar" aria-label="Transfer progress"
           aria-valuemin={0} aria-valuemax={100} aria-valuenow={transferPercent}>
           <span style:width={`${transferPercent}%`}></span>
         </div>
@@ -103,6 +111,16 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 0.78rem;
+  }
+
+  .transfer-open {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
 
   .transfer-track {

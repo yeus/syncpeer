@@ -23,6 +23,7 @@
   import X from "lucide-svelte/icons/x";
   import ListRow from "./ListRow.svelte";
   import StatusChip from "./StatusChip.svelte";
+  import type { FolderSyncStatus } from "../lib/folderSyncStatus.ts";
 
   export interface RootFolderItem {
     kind: "root-folder";
@@ -40,6 +41,8 @@
     localOnly?: boolean;
     /** Files live in a real local directory instead of Syncpeer's encrypted storage. */
     localDirectory?: boolean;
+    /** Per-folder sync summary rendered next to the folder mode. */
+    syncStatus: FolderSyncStatus;
     statsText: string;
   }
 
@@ -161,10 +164,8 @@
     return value.name;
   };
 
-  const rootMetaText = (value: RootFolderItem) => value.localOnly
-    ? "Local files retained · not offered by connected peer"
-    : [value.readOnly ? "read-only" : "read-write",
-      value.wholeFolderSync ? "whole folder synced" : "favorites only", value.statsText].join(" · ");
+  const rootMetaText = (value: RootFolderItem) =>
+    [value.readOnly ? "read-only" : "read-write", value.statsText].join(" · ");
 
   const syncToggleTitle = (value: RootFolderItem) => value.localDirectory
     ? "A local directory always mirrors the whole folder; pause it in folder settings"
@@ -332,6 +333,19 @@
   };
 </script>
 
+{#snippet rootSyncMeta(value: RootFolderItem)}
+  {#if value.localOnly}
+    <div class="item-meta">Local files retained · not offered by connected peer</div>
+  {:else}
+    <div class="item-meta root-sync-meta" data-testid={`folder-sync-status-${value.folderId}`}
+      data-tone={value.syncStatus.tone}>
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span class="sync-label" class:truncate={viewMode === "compact"}>{value.syncStatus.label}</span>
+      <span class="sync-rest">· {rootMetaText(value)}</span>
+    </div>
+  {/if}
+{/snippet}
+
 <ListRow>
   {#if canClickMain(item)}
     <div
@@ -404,7 +418,7 @@
       </div>
 
       {#if item.kind === "root-folder"}
-        <div class="item-meta">{rootMetaText(item)}</div>
+        {@render rootSyncMeta(item)}
         {#if item.encrypted && item.passwordError}
           <div class="item-meta">{item.passwordError}</div>
         {/if}
@@ -509,7 +523,7 @@
     </div>
 
     {#if item.kind === "root-folder"}
-      <div class="item-meta">{rootMetaText(item)}</div>
+      {@render rootSyncMeta(item)}
       {#if item.encrypted && item.passwordError}
         <div class="item-meta">{item.passwordError}</div>
       {/if}
@@ -763,6 +777,51 @@
   .item-title-row,
   .item-meta {
     position: relative;
+  }
+
+  .root-sync-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    min-width: 0;
+  }
+
+  .sync-dot {
+    flex: 0 0 auto;
+    width: 0.48rem;
+    height: 0.48rem;
+    border-radius: 50%;
+    background: var(--state-offline-text);
+  }
+
+  .root-sync-meta[data-tone="active"] .sync-dot {
+    background: var(--color-secondary);
+  }
+
+  .root-sync-meta[data-tone="attention"] .sync-dot {
+    background: var(--state-danger-text);
+  }
+
+  .root-sync-meta[data-tone="success"] .sync-dot {
+    background: var(--state-success-dot);
+  }
+
+  .sync-label {
+    flex: 0 0 auto;
+  }
+
+  .sync-label.truncate {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sync-rest {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .item-main-hit-clickable {

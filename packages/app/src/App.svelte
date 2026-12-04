@@ -25,6 +25,7 @@
   import FoldersTab from "./components/FoldersTab.svelte";
   import PimTab from "./components/PimTab.svelte";
   import { createTauriAdapters } from "./lib/tauriAdapters.js";
+  import { syncOverview } from "./lib/folderSyncStatus.ts";
   import { getAppBuildInfo } from "./lib/appInfo.ts";
   import {
     createAppActions,
@@ -585,6 +586,10 @@
   let activeDownloads = $derived(Object.values(app.favorites.activeDownloads));
   let activeDownloadProgressPercent = $derived(downloadProgressPercent(activeDownloads));
   let activeDownloadSummary = $derived(downloadSummary(activeDownloads));
+  let syncHeader = $derived(syncOverview(app.sync.folderSummaries,
+    activeDownloads.length > 0
+      ? { label: activeDownloadSummary, percent: activeDownloadProgressPercent }
+      : null));
   let contentScrollKey = $derived(
     `${app.currentPage}:${app.settingsSection}:${app.activeTab}:${app.session.currentFolderId}:${app.session.currentPath}`,
   );
@@ -1104,10 +1109,11 @@
       peerError={app.session.peerStatus?.error ?? null}
       paused={app.ui.autoConnectPaused}
       expanded={app.ui.isConnectionDetailsExpanded}
-      transferSummary={activeDownloadSummary}
+      transferSummary={syncHeader?.text ?? ""}
       transferNotice={app.ui.downloadNotice}
-      transferPercent={activeDownloadProgressPercent}
+      transferPercent={syncHeader?.percent ?? null}
       updatedAt={app.activeTab === "folders" ? app.session.lastUpdatedAt : ""}
+      onOpenTransfer={() => actions.switchTab("folders")}
       onOpenSettings={() => actions.openGeneralSettings("overview")}
       onToggleDetails={() => {
         app.ui.isConnectionDetailsExpanded = !app.ui.isConnectionDetailsExpanded;

@@ -394,21 +394,21 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
   private fun command(input: JSONObject): Any? {
     ensureRuntime()
     if (Build.VERSION.SDK_INT < 26 || !bound) {
-      throw FileNotFoundException(documentRuntimeFailureMessage(summary()))
+      throw DocumentProviderFailure(documentRuntimeFailureMessage(summary()))
     }
     val owner = try {
       ready.get(30, TimeUnit.SECONDS)
     } catch (error: Exception) {
-      throw FileNotFoundException(documentRuntimeFailureMessage(error.message.orEmpty()))
+      throw DocumentProviderFailure(documentRuntimeFailureMessage(error.message.orEmpty()))
     }
     val status = try {
       // Allow the bounded 30s WebView startup plus storage/bootstrap overhead.
       owner.status().get(45, TimeUnit.SECONDS)
     } catch (error: Exception) {
-      throw FileNotFoundException(documentRuntimeFailureMessage(error.message.orEmpty()))
+      throw DocumentProviderFailure(documentRuntimeFailureMessage(error.message.orEmpty()))
     }
     if (status.phase == "error" || status.summary.contains(PRIVATE_STORAGE_UNRECOGNIZED)) {
-      throw FileNotFoundException(documentRuntimeFailureMessage(status.summary))
+      throw DocumentProviderFailure(documentRuntimeFailureMessage(status.summary))
     }
     return try {
       owner.command(input).get().opt("result").takeUnless { it == JSONObject.NULL }
@@ -427,7 +427,7 @@ class SyncpeerDocumentsProvider : DocumentsProvider() {
           generateSequence(error as Throwable?) { it.cause }.take(4)
             .joinToString(">") { it.javaClass.simpleName })
       }
-      throw FileNotFoundException(documentProviderFailureMessage(error))
+      throw DocumentProviderFailure(documentProviderFailureMessage(error))
     }
   }
 

@@ -15,8 +15,49 @@ class DocumentProviderFailureMessagesTest {
   @Test fun providerMessagesStayPrecise() {
     assertEquals("Document is stale. Update it in Syncpeer.",
       documentProviderFailureMessage(IllegalStateException("Document is stale. Update it in Syncpeer.")))
-    assertEquals("Syncpeer's local storage service restarted. Try again in a moment.",
+    assertEquals(DOCUMENT_RUNTIME_RESTARTING_MESSAGE,
       documentProviderFailureMessage(FileNotFoundException("Document runtime closed.")))
+  }
+
+  @Test fun everyRuntimeShutdownSpellingIsRuntimeClosed() {
+    // The host emits three different shutdown sentences; all mean the same
+    // transient restart and must not collapse into "other".
+    for (message in listOf("Document runtime is closed.", "Document runtime closed before replying.",
+      "Document runtime is closing.")) {
+      assertEquals(message, "runtime-closed", documentStorageFailureCategory(IllegalStateException(message)))
+    }
+  }
+
+  @Test fun providerFailuresKeepTheirSentenceAtTheCommandBridge() {
+    // The provider already chose a fixed, path-free sentence. The plugin must
+    // not classify that text again: 2026-12-03 field logs showed a
+    // runtime-closed failure arriving as "other" and reaching the user as
+    // "Check the vault and Android System WebView".
+    val causes = listOf(
+      IllegalStateException("Document vault is locked"),
+      IllegalStateException("Document is stale. Update it in Syncpeer."),
+      IllegalStateException("Too many open documents"),
+      IllegalStateException("permission denied"),
+      IllegalStateException("Document runtime closed before replying."),
+      IllegalStateException("Document runtime is closed."),
+      IllegalStateException("Document runtime is closing."),
+      java.util.concurrent.ExecutionException(IllegalStateException("Document runtime is closed.")),
+    )
+    for (cause in causes) {
+      val failure = DocumentProviderFailure(documentProviderFailureMessage(cause))
+      assertEquals(failure.message, documentCommandRejectionMessage(failure))
+      assert(!documentCommandRejectionMessage(failure).contains("Android System WebView")) {
+        failure.message.orEmpty()
+      }
+    }
+  }
+
+  @Test fun runtimeClosedKeepsAPreciseFallbackSentence() {
+    // If the provider error is re-created across a process boundary the type is
+    // lost; the text fallback must stay actionable instead of blaming the vault.
+    val providerText = documentProviderFailureMessage(FileNotFoundException("Document runtime closed."))
+    assertEquals(DOCUMENT_RUNTIME_RESTARTING_MESSAGE,
+      documentCommandFailureMessage(FileNotFoundException(providerText)))
   }
 
   @Test fun runtimeCategoriesReachTheCommandMessage() {

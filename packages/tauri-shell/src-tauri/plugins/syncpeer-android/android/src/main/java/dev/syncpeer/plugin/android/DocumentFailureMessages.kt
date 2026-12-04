@@ -1,5 +1,7 @@
 package dev.syncpeer.plugin.android
 
+import java.io.FileNotFoundException
+
 /** Fixed marker for an app-classified document failure; never user text. */
 internal const val DOCUMENT_FAILURE_CODE_PREFIX = "SYNCPEER_DOCUMENT_FAILURE:"
 
@@ -10,6 +12,13 @@ internal const val DOCUMENT_RUNTIME_RESTARTING_MESSAGE =
 /** User-facing text when automatic recovery gave up. */
 internal const val DOCUMENT_RUNTIME_UNAVAILABLE_MESSAGE =
   "Syncpeer could not restart its local storage service. Reopen Syncpeer to retry."
+
+/**
+ * A provider-authored failure whose message is already a fixed, path-free
+ * sentence. The provider decides the wording once; the plugin must not classify
+ * the resulting text a second time.
+ */
+internal class DocumentProviderFailure(message: String) : FileNotFoundException(message)
 
 private const val DOCUMENT_RUNTIME_UNKNOWN_MESSAGE =
   "Syncpeer's local storage service is unavailable. Reopen Syncpeer to retry."
@@ -70,7 +79,9 @@ internal fun documentStorageFailureCategory(error: Throwable): String {
     chain.any { it.javaClass.simpleName == "TimeoutException" } -> "runtime-timeout"
     messages.any { it.contains("vault is locked", ignoreCase = true) } -> "vault-locked"
     messages.any { it.contains("Document is stale", ignoreCase = true) } -> "stale"
-    messages.any { it.contains("Document runtime closed", ignoreCase = true) } -> "runtime-closed"
+    messages.any { it.contains("Document runtime", ignoreCase = true) &&
+      (it.contains("closed", ignoreCase = true) ||
+        it.contains("closing", ignoreCase = true)) } -> "runtime-closed"
     messages.any { it.contains("folder is not open", ignoreCase = true) } -> "folder-not-open"
     messages.any { it.contains("replica file is unavailable", ignoreCase = true) } -> "replica-unavailable"
     messages.any { it.contains("invalid document id", ignoreCase = true) } -> "invalid-document-id"
@@ -150,7 +161,7 @@ internal fun documentProviderFailureMessage(error: Throwable): String {
     "folder-credentials" -> "Syncpeer cannot unlock this folder yet. Open Syncpeer and try again."
     "replica-unavailable" -> "This file is not stored on this device yet. Open it in Syncpeer first."
     "stale" -> "Document is stale. Update it in Syncpeer."
-    "runtime-closed" -> "Syncpeer's local storage service restarted. Try again in a moment."
+    "runtime-closed" -> DOCUMENT_RUNTIME_RESTARTING_MESSAGE
     "invalid-document-id" -> "Syncpeer does not recognize this document link."
     "too-many-open" -> "Too many Syncpeer documents are open. Close some and try again."
     "invalid-range" -> "Syncpeer could not read the requested part of this document."
@@ -162,6 +173,14 @@ internal fun documentProviderFailureMessage(error: Throwable): String {
     "runtime-unavailable" -> DOCUMENT_RUNTIME_RESTARTING_MESSAGE
     else -> "Syncpeer could not open this document. Reopen Syncpeer and try again."
   }
+}
+
+/** The provider already chose a fixed sentence; never re-classify it. */
+internal fun documentCommandRejectionMessage(error: Throwable): String {
+  val providerFailure = generateSequence(error as Throwable?) { it.cause }
+    .filterIsInstance<DocumentProviderFailure>()
+    .firstOrNull()
+  return providerFailure?.message ?: documentCommandFailureMessage(error)
 }
 
 /** Preserve a safe app-authored cause; never forward arbitrary exception text. */
@@ -177,7 +196,7 @@ internal fun documentCommandFailureMessage(error: Throwable): String {
   return when (documentStorageFailureCategory(error)) {
     "vault-locked" -> "Unlock Syncpeer's protected local storage before saving folder passwords."
     "runtime-timeout" -> "Syncpeer's document service timed out. The current peer connection was not changed."
-    "runtime-unavailable" -> DOCUMENT_RUNTIME_RESTARTING_MESSAGE
+    "runtime-closed", "runtime-unavailable" -> DOCUMENT_RUNTIME_RESTARTING_MESSAGE
     "protected-metadata-key-missing", "protected-metadata-key-invalid",
     "protected-secret-decryption", "keystore-alias-missing" ->
       "Protected local storage could not be opened. Check Syncpeer storage settings."

@@ -32,7 +32,8 @@ import { createServiceTransferScheduler } from "../../core/src/sync/serviceTrans
 import { createServiceUploadBridge } from "../../core/src/sync/serviceUploadBridge.js";
 import { decodeBase64, encodeBase64 } from "../../core/src/transfer/base64.js";
 import { parseServiceCommand } from "../../core/src/sync/serviceProtocol.js";
-import { safeNativeBepDiagnostic, safeNativeDiscoveryDiagnostic, safeNativeTransferDiagnostic } from "./nativeDiagnosticFields.js";
+import { safeNativeBepDiagnostic, safeNativeDiscoveryDiagnostic,
+  safeNativeDocumentQueueDiagnostic, safeNativeTransferDiagnostic } from "./nativeDiagnosticFields.js";
 
 type AndroidRuntime = { getNamedPort: (name: string) => Promise<MessagePort> };
 type AndroidRuntimeRequest = (input: object) => Promise<unknown>;
@@ -253,6 +254,11 @@ async function createDocuments(android: AndroidRuntime, onBootstrapStage: (stage
       remove: async () => { await secret("remove"); }, isDeviceUnlocked: async () => await secret("isDeviceUnlocked") === true },
     onSessionConfigurationChange: invalidateSessionConfiguration,
     onDocumentChange: async () => { await request({ method: "documentChanged" }); },
+    onDiagnostic: (event, details) => {
+      if (event !== "document.command.queue_wait") return;
+      const safe = safeNativeDocumentQueueDiagnostic(details);
+      if (safe) void request({ operation: "diagnostic", event, ...safe }).catch(() => undefined);
+    },
     onInitializeStage: onBootstrapStage });
   onBootstrapStage("filesystem-initialize");
   await documents.initialize();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
-import { createDocumentFilesystem } from "../packages/core/dist/sync/documentFilesystem.js";
+import { createDocumentFilesystem, queueWaitDiagnostic } from "../packages/core/dist/sync/documentFilesystem.js";
 import { encodeDocumentId, decodeDocumentId } from "../packages/core/dist/sync/documentId.js";
 import { changesSessionConfiguration, dispatchDocumentCommandWithSessionConfiguration,
   deriveUntrustedFolderCrypto, loadEncryptedDiskMetadata } from "../packages/core/dist/filesystem.js";
@@ -1883,4 +1883,18 @@ test("a case collision during folder opening is retained in status without abort
     assert.doesNotMatch(folder.error ?? "", /Photos|photos/,
       "the status error stays path-free; paths live in caseCollision");
   } finally { await documents.close(); }
+});
+
+test("reports a long document queue wait with the operation that held it", () => {
+  assert.equal(queueWaitDiagnostic({ operation: "setVisibleFolders", holder: "favoriteSync",
+    waitMs: 4_999, lastReportedAtMs: 0, nowMs: 10_000 }), null);
+  assert.deepEqual(queueWaitDiagnostic({ operation: "setVisibleFolders", holder: "favoriteSync",
+    waitMs: 130_433, lastReportedAtMs: 0, nowMs: 200_000 }),
+  { operation: "setVisibleFolders", holder: "favoriteSync", waitMs: 130_433 });
+  assert.deepEqual(queueWaitDiagnostic({ operation: "saveUiState", holder: undefined,
+    waitMs: 6_000, lastReportedAtMs: 0, nowMs: 60_000 }),
+  { operation: "saveUiState", holder: "none", waitMs: 6_000 },
+  "An idle queue means the isolate was busy outside document work");
+  assert.equal(queueWaitDiagnostic({ operation: "saveUiState", holder: "favoriteSync",
+    waitMs: 6_000, lastReportedAtMs: 50_000, nowMs: 60_000 }), null);
 });

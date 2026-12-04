@@ -144,6 +144,8 @@ interface DocumentRuntime {
   syncMutationRevision: number;
   queue: Promise<void>;
   activeQueueOperation?: string;
+  /** Throttle for queue-wait diagnostics; advisory and in-memory only. */
+  lastQueueWaitDiagnosticAtMs: number;
   readonly concurrentReads: Set<Promise<unknown>>;
   closeTask: Promise<void> | undefined;
 }
@@ -276,12 +278,40 @@ const syncNeutralOperations = new Set(["status", "profileSettings", "connectionP
   "publishedRead", "cacheRegistrations", "cachedFiles", "favoriteSyncState", "syncBaseline",
   "saveFavoriteSyncSummary", "loadDirectorySnapshot", "directorySnapshot", "uiState", "saveUiState"]);
 
+const QUEUE_WAIT_REPORT_MS = 5_000;
+const QUEUE_WAIT_REPORT_INTERVAL_MS = 30_000;
+
+/** Decide whether a queued command waited long enough to be worth journaling.
+ * A wait is real elapsed time, so `holder` may be absent when the isolate was
+ * blocked outside this queue (for example by long session work).
+ */
+export const queueWaitDiagnostic = (input: {
+  operation: string;
+  holder: string | undefined;
+  waitMs: number;
+  lastReportedAtMs: number;
+  nowMs: number;
+}): { operation: string; holder: string; waitMs: number } | null => {
+  if (input.waitMs < QUEUE_WAIT_REPORT_MS ||
+    input.nowMs - input.lastReportedAtMs < QUEUE_WAIT_REPORT_INTERVAL_MS) return null;
+  return { operation: input.operation, holder: input.holder ?? "none", waitMs: input.waitMs };
+};
+
 const runQueued = <T>(runtime: DocumentRuntime, fn: () => Promise<T>, operation = "other"): Promise<T> => {
   const mutates = !syncNeutralOperations.has(operation);
   if (mutates) runtime.syncMutationRevision++;
+  const queuedAtMs = Date.now();
   const task = runtime.queue.then(async () => {
     await Promise.allSettled([...runtime.concurrentReads]);
     if (runtime.closed) throw new Error("Documents are closed.");
+    const nowMs = Date.now();
+    const waited = queueWaitDiagnostic({ operation, holder: runtime.activeQueueOperation,
+      waitMs: nowMs - queuedAtMs, lastReportedAtMs: runtime.lastQueueWaitDiagnosticAtMs, nowMs });
+    if (waited) {
+      runtime.lastQueueWaitDiagnosticAtMs = nowMs;
+      try { runtime.options.onDiagnostic?.("document.command.queue_wait", waited); }
+      catch { /* Diagnostics must never interrupt document work. */ }
+    }
     runtime.activeQueueOperation = operation;
     return fn().finally(() => {
       if (mutates) runtime.syncMutationRevision++;
@@ -2852,6 +2882,7 @@ export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => 
     syncMutationRevision: 0,
     queue: Promise.resolve(),
     concurrentReads: new Set(),
+    lastQueueWaitDiagnosticAtMs: 0,
     closeTask: undefined,
   };
   runtime.vault = createCredentialVault({
@@ -2866,6 +2897,8 @@ export const createDocumentFilesystem = (options: DocumentFilesystemOptions) => 
   runtime.configs = createFolderRegistryStorage(options.profile, runtime.vault);
   return {
     favoriteSyncRevision: () => runtime.syncMutationRevision,
+    /** Diagnostic-only view of the queued document operation currently running. */
+    activeQueueOperation: () => runtime.activeQueueOperation ?? "none",
     ...createLifecycleActions(runtime),
     ...createSettingsActions(runtime),
     ...createFolderActions(runtime),

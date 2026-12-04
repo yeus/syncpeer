@@ -232,11 +232,12 @@ class DocumentRuntimeService : Service() {
             await globalThis.syncpeerDocumentsCore.startDocuments(android, step => { stage = step; });
           const initializationMs = Date.now() - initializeStarted;
           stage = "command";
+          const queueHolder = globalThis.syncpeerDocuments.activeQueueOperation?.() ?? "none";
           const commandStarted = Date.now();
           const result = await globalThis.syncpeerDocuments.command(input);
           return JSON.stringify({result: result === undefined ? null : result,
             __documentTimings: {initializationMs: wasInitialized ? 0 : initializationMs,
-              commandMs: Date.now() - commandStarted}});
+              commandMs: Date.now() - commandStarted, queueHolder}});
         } catch (error) {
           // No exception messages, document contents, paths or secret material
           // cross the diagnostic boundary. Only fixed bootstrap stages/types.
@@ -333,12 +334,17 @@ class DocumentRuntimeService : Service() {
           val startupMs = timing.optLong("initializationMs")
           val commandMs = timing.optLong("commandMs")
           val operation = input.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other"
+          // Names the operation that held the queue when this command was
+          // enqueued, or "none" when the isolate was busy outside the queue.
+          val queueHolder = timing.optString("queueHolder").takeIf {
+            it == "none" || it.matches(Regex("[A-Za-z]{1,48}"))
+          } ?: "none"
           if ((startupMs >= 1_000 || commandMs >= 1_000) &&
               applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
-            Log.w("SyncpeerRuntime", "document.runtime.stage_slow operation=$operation initializationMs=$startupMs commandMs=$commandMs")
+            Log.w("SyncpeerRuntime", "document.runtime.stage_slow operation=$operation initializationMs=$startupMs commandMs=$commandMs queueHolder=$queueHolder")
           if (startupMs >= 1_500 || commandMs >= 1_500)
             DiagnosticLogJournal.recordNative(applicationContext, "native.document.operation_slow",
-              "warning", JSONObject().put("operation", operation)
+              "warning", JSONObject().put("operation", operation).put("queueHolder", queueHolder)
                 .put("initializationMs", startupMs).put("commandMs", commandMs))
         }
         val phase = reply.optJSONObject("result")?.optJSONObject("vault")
@@ -1348,11 +1354,15 @@ class DocumentRuntimeService : Service() {
           return JSON.stringify({result: {phase: "idle"}});
         """.trimIndent(), ByteArray(0), SESSION_STOP_TIMEOUT_MS, highPriority = true,
           diagnosticOperation = "sessionStop").whenComplete { _, error ->
-          DiagnosticLogJournal.recordNative(applicationContext,
+          val stopSync = favoriteSyncTelemetry
+        DiagnosticLogJournal.recordNative(applicationContext,
             if (error == null) "native.session.stop.completed" else "native.session.stop.failed",
             if (error == null) "info" else "warning",
             JSONObject().put("durationMs", (SystemClock.elapsedRealtime() - stopStartedAtMs).coerceIn(0L, 120_000L))
-              .put("reason", if (error == null) "none" else "shutdown_unconfirmed"))
+              .put("reason", if (error == null) "none" else "shutdown_unconfirmed")
+              .put("syncStage", stopSync?.stage?.takeIf { it.matches(Regex("[A-Za-z]{1,24}")) } ?: "none")
+              .put("syncElapsedMs", ((SystemClock.elapsedRealtime() - favoriteSyncStartedAtMs)
+                .coerceIn(0L, 86_400_000L)).takeIf { stopSync != null } ?: 0L))
           if (error != null && applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             Log.w("SyncpeerRuntime", "session stop gave up after ${SESSION_STOP_TIMEOUT_MS}ms")
           }
@@ -1813,6 +1823,16 @@ class DocumentRuntimeService : Service() {
           details.put(key, request.optLong(key).coerceIn(0L, 1_000_000_000_000L))
         }
         DiagnosticLogJournal.recordNative(applicationContext, event, "info", details)
+        return reply.put("result", JSONObject.NULL).toString()
+      }
+      if (event == "document.command.queue_wait") {
+        val operation = request.optString("operation").takeIf { it.matches(Regex("[A-Za-z]{1,48}")) } ?: "other"
+        val holder = request.optString("holder").takeIf {
+          it == "none" || it.matches(Regex("[A-Za-z]{1,48}"))
+        } ?: "none"
+        val waitMs = request.optLong("waitMs", 0).coerceIn(0L, 86_400_000L)
+        DiagnosticLogJournal.recordNative(applicationContext, event, "warning",
+          JSONObject().put("operation", operation).put("holder", holder).put("waitMs", waitMs))
         return reply.put("result", JSONObject.NULL).toString()
       }
       if (event == "core.transfer.stage") {

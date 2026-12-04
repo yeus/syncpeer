@@ -87,3 +87,16 @@ export const safeNativeTransferDiagnostic = (details?: Record<string, unknown>) 
       ["network", "storage", "cancelled", "unavailable", "other", "none"] as const, "none"),
   };
 };
+
+const operationName = (value: unknown): string =>
+  typeof value === "string" && /^[A-Za-z]{1,48}$/.test(value) ? value : "other";
+
+/** Queue waits cross the isolate boundary as fixed operation names and bounded
+ * time only; `holder` is "none" when the isolate was busy outside the queue. */
+export const safeNativeDocumentQueueDiagnostic = (details?: Record<string, unknown>) => {
+  const waitMs = details?.waitMs;
+  if (typeof waitMs !== "number" || !Number.isSafeInteger(waitMs) ||
+    waitMs < 0 || waitMs > 86_400_000) return null;
+  return { operation: operationName(details?.operation),
+    holder: operationName(details?.holder), waitMs };
+};

@@ -37,6 +37,8 @@ interface DiagnosticsTestItem {
   name: string;
   description: string;
   categoryId: string;
+  /** Downloading tests are explicit only; "run all" must not consume the user's data. */
+  manual?: boolean;
 }
 
 interface DiagnosticsDefinition {
@@ -628,6 +630,60 @@ export const createDiagnosticsActions = (args: {
       },
       fn: async () => runFolderDiagnosticsTest(options),
     },
+    {
+      test: {
+        id: "core.sync_speed",
+        name: "Sync Speed (Read-only)",
+        description: "Reads up to 20 remote files (64 MiB cap) through the active session and reports throughput and gaps. Does not write or delete anything.",
+        categoryId: "core",
+        manual: true,
+      },
+      fn: async () => {
+        const remote = args.state.session.remoteFs;
+        const folderId = args.state.session.currentFolderId;
+        if (!args.state.session.isConnected || !remote || !folderId) {
+          return { skipped: true, reason: "Connect a peer and open a folder first." };
+        }
+        const listed = await (remote.listFiles?.(folderId) ?? remote.readDir(folderId, ""));
+        const files: Array<{ path: string; size: number }> = [];
+        let total = 0;
+        for (const entry of listed) {
+          if (entry.type !== "file") continue;
+          const size = Number(entry.size ?? 0);
+          if (!Number.isSafeInteger(size) || size <= 0) continue;
+          if (files.length >= 20 || total + size > 64 * 1024 * 1024) continue;
+          files.push({ path: entry.path, size });
+          total += size;
+        }
+        if (files.length === 0) return { skipped: true, reason: "No remote files are available in this folder." };
+        const startedAt = performance.now();
+        const completions: number[] = [];
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(6, files.length) }, async () => {
+          for (;;) {
+            const index = next++;
+            if (index >= files.length) return;
+            await remote.readFileFully(folderId, files[index].path);
+            completions.push(performance.now() - startedAt);
+          }
+        }));
+        const sorted = [...completions].sort((left, right) => left - right);
+        const gaps = sorted.slice(1).map((value, index) => value - sorted[index]);
+        const elapsedMs = Math.max(...completions);
+        const report = {
+          files: files.length,
+          bytes: total,
+          elapsedMs: Math.round(elapsedMs),
+          mibPerSecond: Number((total / 1024 / 1024 / (elapsedMs / 1000)).toFixed(2)),
+          firstFileMs: Math.round(sorted[0] ?? 0),
+          maxGapMs: Math.round(gaps.length ? Math.max(...gaps) : 0),
+          p95GapMs: Math.round(gaps.length ? [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length * 0.95)] : 0),
+        };
+        pushSessionLog(args.state, "info", "sync.speed.result",
+          "Read-only sync speed diagnostic completed.", report);
+        return report;
+      },
+    },
     ...pimDefinitions(),
     ...syncthingDefinitions(args),
     ...androidDefinitions(args),
@@ -664,7 +720,7 @@ export const createDiagnosticsActions = (args: {
     options?: DiagnosticsRunOptions,
   ) => {
     const selected = definitions(options).filter(
-      (item) => item.test.categoryId === categoryId,
+      (item) => item.test.categoryId === categoryId && item.test.manual !== true,
     );
     if (selected.length === 0) {
       throw new Error(`No diagnostics tests found for category: ${categoryId}`);
@@ -685,7 +741,8 @@ export const createDiagnosticsActions = (args: {
   };
 
   const runAllDiagnostics = async (options?: DiagnosticsRunOptions) => {
-    const execution = await executeDefinitions(definitions(options));
+    const execution = await executeDefinitions(definitions(options)
+      .filter(item => item.test.manual !== true));
     return {
       buildInfo: args.appInfo,
       summary: {

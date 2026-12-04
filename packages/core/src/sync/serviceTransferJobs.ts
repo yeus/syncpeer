@@ -60,7 +60,7 @@ export const createServiceTransferJobs = (deps: {
   progress: (value: ServiceTransferProgress) => void | Promise<void>;
   diagnostic?: (value: ServiceTransferDiagnostic) => void | Promise<void>;
   readStaged?: (stageId: string, size: number, offset: number, length: number) => Promise<Uint8Array>;
-  runExclusive?: (work: () => Promise<void>) => Promise<void>;
+  runExclusive?: (job: ServiceTransferRequest, work: () => Promise<void>) => Promise<void>;
   /** Effective per-folder policy; a reason keeps the job queued instead of failing it. */
   defer?: (job: ServiceTransferRequest) => Promise<string | null> | string | null;
 }) => {
@@ -241,7 +241,7 @@ export const createServiceTransferJobs = (deps: {
       if (terminal.has(job.id)) return { started: false };
       const submittedAt = Date.now();
       const controller = new AbortController();
-      const promise = (deps.runExclusive ?? (async work => work()))(async () => {
+      const promise = (deps.runExclusive ?? (async (_job, work) => work()))(job, async () => {
         diagnose({ stage: "queue_wait", durationMs: Date.now() - submittedAt });
         controller.signal.throwIfAborted();
         const remote = deps.remoteFs();

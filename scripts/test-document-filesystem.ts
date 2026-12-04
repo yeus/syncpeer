@@ -1898,3 +1898,46 @@ test("reports a long document queue wait with the operation that held it", () =>
   assert.equal(queueWaitDiagnostic({ operation: "saveUiState", holder: "favoriteSync",
     waitMs: 6_000, lastReportedAtMs: 50_000, nowMs: 60_000 }), null);
 });
+
+test("setVisibleFolders does not wait behind a blocked document write", { timeout: 10_000 }, async () => {
+  const { openStorage } = memoryDocumentStorage();
+  const profile = await openStorage("profile");
+  let remembered: string | null = null;
+  const documents = createDocumentFilesystem({
+    profileId: "visible-folders-queue-fixture", deviceCounterId: "79", openStorage, profile, randomBytes,
+    rememberedSecret: { isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async (value: string) => { remembered = value; }, remove: async () => { remembered = null; } },
+  });
+  await documents.initialize();
+  await documents.createLocalVault();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
+  const original = profile.createSink;
+  profile.createSink = async (path: string, size: number) => {
+    const sink = await original(path, size);
+    return { ...sink, commit: async () => {
+      if (path === ".syncpeer-vault-record") { entered(); await gate; }
+      await sink.commit();
+    } };
+  };
+  try {
+    const slow = documents.saveUiState({ visible: ["stale"] });
+    await enteredPromise;
+    const startedAt = performance.now();
+    const outcome = await Promise.race([
+      documents.setVisibleFolders(["kept"]).then(() => "resolved"),
+      new Promise<string>(resolve => setTimeout(() => resolve("blocked"), 1_000)),
+    ]);
+    const elapsed = performance.now() - startedAt;
+    assert.equal(outcome, "resolved",
+      `setVisibleFolders waited ${elapsed.toFixed(0)}ms behind the document queue`);
+    assert.ok(elapsed < 500, `setVisibleFolders took ${elapsed.toFixed(0)}ms`);
+    release();
+    await slow;
+  } finally {
+    release();
+    await documents.close();
+  }
+});

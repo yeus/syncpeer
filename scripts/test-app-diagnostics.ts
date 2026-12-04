@@ -40,6 +40,7 @@ test("exposes the complete in-app diagnostics catalog", async () => {
       "device.transfer_job_status",
       "network.saved_peer_paths",
       "core.folder_diagnostics",
+      "core.sync_speed",
       "pim.canonical_paths",
       "pim.vcf_roundtrip",
       "pim.ics_roundtrip",
@@ -50,6 +51,16 @@ test("exposes the complete in-app diagnostics catalog", async () => {
       "android.transfer_runtime_command",
     ],
   );
+});
+
+test("sync speed diagnostic is manual and skips without a session", async () => {
+  const fixture = createFixture();
+  const catalog = await fixture.loadDiagnosticsCatalog();
+  const item = catalog.tests.find(test => test.id === "core.sync_speed");
+  assert.equal(item?.manual, true);
+  const report = await fixture.runDiagnosticsTestById("core.sync_speed");
+  assert.equal(report.results[0]?.ok, true);
+  assert.equal((report.results[0]?.details as { skipped?: boolean } | undefined)?.skipped, true);
 });
 
 test("runs a selected diagnostics definition", async () => {

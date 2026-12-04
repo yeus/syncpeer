@@ -615,23 +615,41 @@ const syncFolderFavorites = async (args: {
   const estimate = estimateFavoriteWork(candidates, context.cached, context.entries);
   await writeSummary(summaryOf(estimate.pending > 0 ? "syncing" : "synced", estimate.pending, estimate.problems));
   let summaryWrittenAtMs = Date.now();
-  for (const [index, candidate] of candidates.entries()) {
-    // Never interrupt a publication, deletion, or rename transaction. Discard
-    // the remaining plan so a manual transfer cannot make its baselines stale.
-    if (shouldYield?.()) {
-      await writeSummary(summaryOf("waiting", Math.max(0, estimate.pending - index), estimate.problems));
-      return results.concat(candidates.slice(index).map(item => ({
-        folderId: folder.id, path: item.path, result: "waiting" as const, message: "Manual transfer has priority.",
-      })));
+  // Candidate state is per path; the document runtime serializes its writes.
+  // A small pool overlaps file transfers while preserving result order.
+  const FAVORITE_DOWNLOAD_CONCURRENCY = 4;
+  const queue = candidates.map((candidate, index) => ({ candidate, index }));
+  const candidateResults: FavoriteSyncResult[] = [];
+  let completed = 0;
+  let yielded = false;
+  const workers = Array.from({ length: Math.min(FAVORITE_DOWNLOAD_CONCURRENCY, queue.length) }, async () => {
+    for (;;) {
+      // Never interrupt a publication, deletion, or rename transaction. Discard
+      // the remaining plan so a manual transfer cannot make its baselines stale.
+      if (shouldYield?.()) { yielded = true; return; }
+      const item = queue.shift();
+      if (!item) return;
+      itemOrdinal = item.index + 1;
+      report?.("processing", itemOrdinal, itemCount, undefined, undefined, Math.max(0, estimate.pending - completed));
+      candidateResults[item.index] = await runCandidate(context, item.candidate);
+      completed++;
+      if (completed % 25 === 0 || Date.now() - summaryWrittenAtMs >= 5000) {
+        summaryWrittenAtMs = Date.now();
+        await writeSummary(summaryOf("syncing", Math.max(0, estimate.pending - completed), estimate.problems));
+      }
     }
-    itemOrdinal = index + 1;
-    report?.("processing", itemOrdinal, itemCount, undefined, undefined, Math.max(0, estimate.pending - index));
-    results.push(await runCandidate(context, candidate));
-    if ((index + 1) % 25 === 0 || Date.now() - summaryWrittenAtMs >= 5000) {
-      summaryWrittenAtMs = Date.now();
-      await writeSummary(summaryOf("syncing", Math.max(0, estimate.pending - index - 1), estimate.problems));
+  });
+  await Promise.all(workers);
+  if (yielded) {
+    for (let index = 0; index < candidates.length; index++) {
+      if (!candidateResults[index]) {
+        candidateResults[index] = { folderId: folder.id, path: candidates[index].path,
+          result: "waiting", message: "Manual transfer has priority." };
+      }
     }
+    await writeSummary(summaryOf("waiting", Math.max(0, estimate.pending - completed), estimate.problems));
   }
+  results.push(...candidateResults.filter((result): result is FavoriteSyncResult => Boolean(result)));
   const retained = pruneEntries(context.entries, candidates, activeFavorites, context.renames);
   if (Object.keys(retained).length !== Object.keys(context.entries).length) {
     context.entries = retained;

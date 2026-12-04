@@ -386,7 +386,9 @@ class AndroidSessionRuntime {
           { bytes: string };
         return decodeBase64(response.bytes, 64 * 1024);
       },
-      runExclusive: this.transferScheduler.runManual,
+      runExclusive: (job, work) => job.direction === "download"
+        ? this.transferScheduler.runDownload(work)
+        : this.transferScheduler.runManual(work),
       diagnostic: value => {
         const safe = safeNativeTransferDiagnostic(value);
         if (safe) void this.nativeRequest({ operation: "diagnostic", event: "core.transfer.stage", ...safe })

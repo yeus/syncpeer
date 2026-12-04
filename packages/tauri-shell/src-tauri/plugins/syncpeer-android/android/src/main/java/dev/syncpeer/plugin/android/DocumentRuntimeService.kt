@@ -232,7 +232,9 @@ class DocumentRuntimeService : Service() {
             await globalThis.syncpeerDocumentsCore.startDocuments(android, step => { stage = step; });
           const initializationMs = Date.now() - initializeStarted;
           stage = "command";
-          const queueHolder = globalThis.syncpeerDocuments.activeQueueOperation?.() ?? "none";
+          const activeQueueOperation = globalThis.syncpeerDocuments.activeQueueOperation;
+          const queueHolderValue = activeQueueOperation ? activeQueueOperation() : null;
+          const queueHolder = queueHolderValue == null ? "none" : queueHolderValue;
           const commandStarted = Date.now();
           const result = await globalThis.syncpeerDocuments.command(input);
           return JSON.stringify({result: result === undefined ? null : result,

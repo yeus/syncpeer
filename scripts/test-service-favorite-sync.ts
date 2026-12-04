@@ -305,12 +305,15 @@ test("manual transfer runs between favorite transactions and the next pass repla
     const queuedFavorite = run();
     resume();
     const result = await favorites;
+    // The favorite pass overlaps independent downloads. A manual transfer
+    // queued during the wave is honored at the next boundary; both candidates
+    // already in flight finish, and the next pass replans from the updated cache.
     assert.equal(result.yielded, true);
-    assert.deepEqual(result.results.map(item => item.result), ["downloaded", "waiting"]);
+    assert.deepEqual(result.results.map(item => item.result), ["downloaded", "downloaded"]);
     await manual;
     await queuedFavorite;
     await run();
-    assert.deepEqual(events, ["a.txt", "manual"]);
+    assert.deepEqual(events, ["a.txt", "b.txt", "manual"]);
     const handle = await documents.open(encodeDocumentId(folderId, "b.txt"), "r");
     assert.equal(new TextDecoder().decode(await documents.read(handle, 0, await documents.size(handle))), "new manual copy");
     await documents.release(handle);

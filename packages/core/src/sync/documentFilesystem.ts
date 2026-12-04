@@ -276,7 +276,8 @@ const removeReplicaPaths = async (
 // reads or UI bookkeeping may leave the reconciliation generation unchanged.
 const syncNeutralOperations = new Set(["status", "profileSettings", "connectionPasswords", "ownedDevices",
   "publishedRead", "cacheRegistrations", "cachedFiles", "favoriteSyncState", "syncBaseline",
-  "saveFavoriteSyncSummary", "loadDirectorySnapshot", "directorySnapshot", "uiState", "saveUiState"]);
+  "saveFavoriteSyncSummary", "loadDirectorySnapshot", "directorySnapshot", "uiState", "saveUiState",
+  "setVisibleFolders"]);
 
 const QUEUE_WAIT_REPORT_MS = 5_000;
 const QUEUE_WAIT_REPORT_INTERVAL_MS = 30_000;
@@ -2632,9 +2633,12 @@ const createSettingsActions = (runtime: DocumentRuntime) => ({
   saveUiState: (value: unknown) => runQueued(runtime, () => runtime.vault.saveUiState(value), "saveUiState"),
   rememberFolder: (folder: { id: string; label: string }) =>
     runQueued(runtime, () => rememberFolderAction(runtime, folder)),
-  setVisibleFolders: (ids: string[]) => runQueued(runtime, async () => {
+  // Provider visibility is in-memory bookkeeping. It must not wait behind a
+  // long sync/list operation on the serialized document queue.
+  setVisibleFolders: async (ids: string[]) => {
+    if (runtime.closed) throw new Error("Documents are closed.");
     setVisibleFoldersAction(runtime, ids);
-  }),
+  },
   recoverOwnedDevice: (syncthingId: string, kit: Parameters<Vault["recoverOwnedDevice"]>[1], password: string) =>
     runQueued(runtime, async () => {
       await reconcileSpaceDeviceMembership(runtime);

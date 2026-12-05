@@ -221,27 +221,38 @@ const providerIsChildAction = (parent: string, child: string): boolean => {
 };
 
 /**
+ * Registered folder stores open on first use. Startup only loads their
+ * registrations so unlocking a profile does not wait for every folder's KDF,
+ * storage initialization and replica scan.
+ */
+const ensureFolderOpen = async (runtime: DocumentRuntime, folderId: string): Promise<FolderRegistration> => {
+  if (runtime.vault.status().phase !== "unlocked" || !runtime.registry) {
+    throw new Error("Document vault is locked.");
+  }
+  const registry = runtime.registry;
+  const folder = registry.getState().find(value => value.id === folderId);
+  if (!folder) throw new Error("Document folder is unavailable.");
+  if (registry.getReplica(folderId) || folder.browseOnly) return folder;
+  try { await registry.open(folderId); }
+  catch (error) { if (!(error instanceof CaseCollisionError)) throw error; }
+  return folder;
+};
+
+/**
  * A provider client may address a folder that is registered but not open yet
  * (for example right after unlock or while the peer session is still settling).
  * Open it on demand instead of failing the document.
  */
 const ensureProviderFolderOpen = async (runtime: DocumentRuntime, folderId: string) => {
-  const registry = runtime.registry;
-  if (!registry || runtime.vault.status().phase !== "unlocked") return;
-  if (registry.getReplica(folderId)) return;
-  const folder = registry.getState().find(value => value.id === folderId);
+  const folder = runtime.registry?.getState().find(value => value.id === folderId);
   if (!folder || folder.browseOnly) return;
-  if (!await runtime.vault.folderPassword(folderId)) return;
-  try { await registry.open(folderId); }
+  try { await ensureFolderOpen(runtime, folderId); }
   catch { /* the caller reports the precise failure afterwards */ }
 };
 
-/** A folder is locally available when its plaintext content lives in a local store. */
-const folderHasLocalContent = (
-  runtime: DocumentRuntime,
-  folder: FolderRegistration,
-): boolean => folder.storageBackend === "native" ||
-  (folder.browseOnly !== true && runtime.registry?.getReplica(folder.id) !== undefined);
+/** A registered non-browse-only folder owns a local store even while it is not open. */
+const folderHasLocalContent = (folder: FolderRegistration): boolean =>
+  folder.storageBackend === "native" || folder.browseOnly !== true;
 
 const assertRanges = (ranges: readonly { offset: number; size: number }[]): void => {
   if (ranges.length > 256 || ranges.some(range => !Number.isSafeInteger(range.offset) || range.offset < 0 ||
@@ -585,7 +596,8 @@ const openFolderRuntime = async (
   }
 };
 
-const openRegisteredFolders = async (runtime: DocumentRuntime): Promise<void> => {
+/** Load registrations and finish interrupted releases; folder stores stay closed until used. */
+const initializeRegisteredFolders = async (runtime: DocumentRuntime): Promise<void> => {
   if (runtime.vault.status().phase !== "unlocked") return;
   await openPersonalSpaceFolder(runtime);
   runtime.registry ??= createFolderRegistry({
@@ -602,13 +614,6 @@ const openRegisteredFolders = async (runtime: DocumentRuntime): Promise<void> =>
     try { await purgePrivateReplicaContents(storage); }
     finally { await storage.close(); }
     await runtime.vault.completeLocalRelease(id);
-  }
-  if (runtime.vault.status().phase === "unlocked") {
-    for (const folder of runtime.registry.getState()) {
-      if (folder.browseOnly || !await runtime.vault.folderPassword(folder.id)) continue;
-      try { await runtime.registry.open(folder.id); }
-      catch (error) { if (!(error instanceof CaseCollisionError)) throw error; }
-    }
   }
 };
 
@@ -639,7 +644,7 @@ const initializeFilesystem = async (runtime: DocumentRuntime) => {
   runtime.options.onInitializeStage?.("vault-load");
   await runtime.vault.initialize();
   runtime.options.onInitializeStage?.("folders-open");
-  await openRegisteredFolders(runtime);
+  await initializeRegisteredFolders(runtime);
   runtime.options.onInitializeStage?.("initial-status");
   return documentStatus(runtime);
 };
@@ -658,21 +663,20 @@ const closeFilesystem = (runtime: DocumentRuntime): Promise<void> => {
 const normalizedDocumentPath = (path: string): string =>
   path.length > 1 && path.endsWith("/") ? path.replace(/\/+$/, "") : path === "/" ? "" : path;
 
-const resolveDocument = (runtime: DocumentRuntime, id: string) => {
+const resolveDocument = async (runtime: DocumentRuntime, id: string) => {
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   const decoded = decodeDocumentId(id);
   const folderId = decoded.folderId, path = normalizedDocumentPath(decoded.path);
   if (path) { assertReplicaPath(path); if (isInternalReplicaPath(path)) throw new Error("Private document."); }
-  const folder = runtime.registry?.getState().find(folder => folder.id === folderId);
-  if (!folder) throw new Error("Document folder is unavailable.");
+  const folder = await ensureFolderOpen(runtime, folderId);
   const replica = runtime.registry!.getReplica(folder.id);
   if (!replica) throw new Error("Document folder is not open.");
   return { folder, replica, path, bytes: runtime.storage.get(folder.storageId)! };
 };
 
 const documentStat = async (runtime: DocumentRuntime, id: string) => {
-  const { folder, path, replica } = resolveDocument(runtime, id);
-  if (!path) return toEntry(folder, "", 0, true, 0, folderHasLocalContent(runtime, folder));
+  const { folder, path, replica } = await resolveDocument(runtime, id);
+  if (!path) return toEntry(folder, "", 0, true, 0, folderHasLocalContent(folder));
   const info = (await (replica.publishedFiles?.() ?? replica.scan())).find(file => file.name === path && !file.deleted && !file.invalid);
   if (!info || ![0, 1].includes(Number(info.type ?? 0))) throw new Error("Document is unavailable.");
   // Availability must be reported by every read path: the Local provider scope
@@ -686,7 +690,7 @@ const openWritableDraft = async (
   id: string,
   truncate: boolean,
 ) => {
-  const { folder, replica, path, bytes } = resolveDocument(runtime, id);
+  const { folder, replica, path, bytes } = await resolveDocument(runtime, id);
   return openDocumentDraft(bytes, { folderId: folder.id, path, truncate, replica,
     folderKey: runtime.folderKeys.get(folder.storageId)!, randomBytes: runtime.options.randomBytes });
 };
@@ -782,21 +786,23 @@ const requireUnlockedRegistry = (runtime: DocumentRuntime): FolderRegistry => {
   return runtime.registry;
 };
 
-const findVisibleFolder = (
+const findVisibleFolder = async (
   runtime: DocumentRuntime,
   folderId: string,
-): FolderRegistration | null => {
+): Promise<FolderRegistration | null> => {
   const registry = requireUnlockedRegistry(runtime);
   const folder = registry.getState().find(value => value.id === folderId);
-  return folder && registry.getReplica(folderId) ? folder : null;
+  if (!folder) return null;
+  // Snapshot metadata is advisory: an unopened or credential-less folder keeps none.
+  try { await ensureFolderOpen(runtime, folderId); } catch { return null; }
+  return registry.getReplica(folderId) ? folder : null;
 };
 
-const favoriteStateTarget = (runtime: DocumentRuntime, folderId: string) => {
+const favoriteStateTarget = async (runtime: DocumentRuntime, folderId: string) => {
   const registry = requireUnlockedRegistry(runtime);
-  const folder = registry.getState().find(value => value.id === folderId);
-  const bytes = folder ? runtime.storage.get(folder.storageId) : undefined;
-  const key = folder ? runtime.folderKeys.get(folder.storageId) : undefined;
-  if (!folder || !bytes || !key || !registry.getReplica(folderId)) throw new Error("Document folder is not open.");
+  const folder = await ensureFolderOpen(runtime, folderId);
+  const bytes = runtime.storage.get(folder.storageId), key = runtime.folderKeys.get(folder.storageId);
+  if (!bytes || !key || !registry.getReplica(folderId)) throw new Error("Document folder is not open.");
   return { bytes, key };
 };
 
@@ -888,7 +894,7 @@ const unlockAfterVaultChange = async (
   change: () => Promise<unknown>,
 ) => {
   await change();
-  await openRegisteredFolders(runtime);
+  await initializeRegisteredFolders(runtime);
   return documentStatus(runtime);
 };
 
@@ -943,6 +949,7 @@ const conversionFolderContext = async (runtime: DocumentRuntime, folderId: strin
   if ([...runtime.handles.values()].some(handle => decodeDocumentId(handle.documentId).folderId === folderId)) {
     throw new Error("Close this folder's open documents before converting it.");
   }
+  await ensureFolderOpen(runtime, folderId);
   const replica = registry.getReplica(folderId), privateBytes = runtime.storage.get(folder.storageId);
   const key = runtime.folderKeys.get(folder.storageId);
   if (!replica?.publishedFiles || !privateBytes || !key) throw new Error("Folder storage is not open.");
@@ -1092,6 +1099,7 @@ const migrateFolderBackendAction = async (runtime: DocumentRuntime, folderId: st
   if ([...runtime.handles.values()].some(handle => decodeDocumentId(handle.documentId).folderId === folderId)) {
     throw new Error("Close this folder's open documents before moving its storage.");
   }
+  await ensureFolderOpen(runtime, folderId);
   const replica = registry.getReplica(folderId), privateBytes = runtime.storage.get(folder.storageId);
   if (!replica?.publishedFiles || !privateBytes) throw new Error("Folder storage is not open.");
   const from: FolderStorageBinding = folder.storageBackend === "native" && folder.nativeRootId
@@ -1149,6 +1157,7 @@ const finalizeFolderMigrationAction = async (runtime: DocumentRuntime, id: strin
   if ([...runtime.handles.values()].some(handle => decodeDocumentId(handle.documentId).folderId === id)) {
     throw new Error("Close this folder's open documents before cleaning up its previous storage.");
   }
+  await ensureFolderOpen(runtime, id);
   const bytes = runtime.storage.get(folder.storageId), key = runtime.folderKeys.get(folder.storageId);
   const replica = registry.getReplica(id);
   if (!bytes || !key || !replica?.publishedFiles) throw new Error("Folder storage is not open.");
@@ -1199,6 +1208,7 @@ const nativeBulkLossPreviewAction = async (runtime: DocumentRuntime, id: string)
   if (folder.storageBackend !== "native" || !folder.nativeRootId) {
     throw new Error("Only native folders can lose files outside Syncpeer.");
   }
+  await ensureFolderOpen(runtime, id);
   const replica = registry.getReplica(id);
   if (!replica?.publishedFiles) throw new Error("Folder is not open.");
   const known = (await replica.publishedFiles())
@@ -1220,6 +1230,7 @@ const confirmNativeBulkLossAction = async (runtime: DocumentRuntime, id: string)
   if (folder.storageBackend !== "native") {
     throw new Error("Only native folders can lose files outside Syncpeer.");
   }
+  await ensureFolderOpen(runtime, id);
   runtime.bulkLossConfirmations.add(id);
   try { await registry.getReplica(id)?.scan(); }
   finally { runtime.bulkLossConfirmations.delete(id); }
@@ -1248,7 +1259,7 @@ const loadDirectorySnapshotAction = async (
   sourceDeviceId: string,
   path: string,
 ) => {
-  const folder = findVisibleFolder(runtime, folderId);
+  const folder = await findVisibleFolder(runtime, folderId);
   if (!folder) return null;
   assertReplicaPath(path || "root");
   return loadDirectorySnapshot(
@@ -1344,6 +1355,7 @@ const cachedFilesAction = async (
   const files: CachedFileRecord[] = [];
   for (const folder of runtime.registry!.getState().filter(folder =>
     !folder.browseOnly && (folderId ? folder.id === folderId : folder.downloads))) {
+    await ensureFolderOpen(runtime, folder.id);
     const stale = await readStaleForFolder(runtime, folder);
     for (const info of await runtime.registry!.getReplica(folder.id)!.scan()) {
       if (info.deleted || info.invalid || Number(info.type ?? 0) !== 0) continue;
@@ -1375,6 +1387,7 @@ const digestCachedFilesAction = async (
     if (!folders.has(file.folderId)) throw new Error("Downloads are not attached.");
     assertReplicaPath(file.path);
     if (isInternalReplicaPath(file.path)) throw new Error("Private document.");
+    await ensureFolderOpen(runtime, file.folderId);
     const replica = runtime.registry!.getReplica(file.folderId)!;
     digests.push({ ...file, hash: await hashReplicaFile(replica, file.path) });
   }
@@ -1389,6 +1402,7 @@ const cachedStatusesAction = async (
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   const folder = runtime.registry!.getState().find(folder => folder.id === folderId && folder.downloads);
   if (!folder) throw new Error("Downloads are not attached.");
+  await ensureFolderOpen(runtime, folderId);
   const replica = runtime.registry!.getReplica(folderId)!;
   const stale = await readStaleForFolder(runtime, folder);
   const files = new Map((await (replica.publishedFiles?.() ?? replica.scan()))
@@ -1405,7 +1419,7 @@ const cachedStatusesAction = async (
 };
 
 const removeDocumentAction = async (runtime: DocumentRuntime, id: string) => {
-  const file = resolveDocument(runtime, id);
+  const file = await resolveDocument(runtime, id);
   const current = await file.replica.scan();
   const old = current.find(info => info.name === file.path && !info.deleted);
   if (!old) return false;
@@ -1444,7 +1458,7 @@ const recordRenamedFavorite = async (
  */
 const renameDirectoryAction = async (
   runtime: DocumentRuntime,
-  file: ReturnType<typeof resolveDocument>,
+  file: Awaited<ReturnType<typeof resolveDocument>>,
   descendants: Awaited<ReturnType<LocalFolderReplica["scan"]>>,
   target: string,
   modifiedMs: number,
@@ -1477,7 +1491,7 @@ const renameDirectoryAction = async (
 const renameDocumentAction = async (runtime: DocumentRuntime, id: string, name: string) => {
   assertReplicaPath(name);
   if (name.includes("/")) throw new Error("Expected one document name.");
-  const file = resolveDocument(runtime, id), current = await file.replica.scan();
+  const file = await resolveDocument(runtime, id), current = await file.replica.scan();
   const old = current.find(info => info.name === file.path && !info.deleted);
   if (!old) throw new Error("Document is unavailable.");
   const parent = file.path.split("/").slice(0, -1).join("/"), target = parent ? `${parent}/${name}` : name;
@@ -1528,8 +1542,8 @@ const statById = async (runtime: DocumentRuntime, id: string) => {
 const statEntry = async (runtime: DocumentRuntime, id: string, folder: FolderRegistration | undefined,
   path: string) => {
   const root = (await runtime.configs.load()).find(value => id === encodeDocumentId(value.id, ""));
-  if (root) return toEntry(root, "", 0, true, 0, folderHasLocalContent(runtime, root));
-  if (folder && path && !runtime.registry!.getReplica(folder.id)) {
+  if (root) return toEntry(root, "", 0, true, 0, folderHasLocalContent(root));
+  if (folder?.browseOnly && path) {
     const remote = await remoteStat(runtime, folder, path);
     if (remote) return remote;
   }
@@ -1542,7 +1556,7 @@ const isProviderStale = async (runtime: DocumentRuntime, id: string) => {
   if (isProviderRoot(canonical)) return false;
   // A remote-only folder has no local bytes at all, so nothing can be stale.
   if (!runtime.registry?.getReplica(decodeDocumentId(canonical).folderId)) return false;
-  const { folder, path, replica } = resolveDocument(runtime, canonical);
+  const { folder, path, replica } = await resolveDocument(runtime, canonical);
   if (!path || !(await readStaleForFolder(runtime, folder))[path]) return false;
   const current = (await (replica.publishedFiles?.() ?? replica.scan()))
     .find(info => info.name === path && !info.deleted && !info.invalid);
@@ -1625,9 +1639,12 @@ const providerVisibleFolders = async (runtime: DocumentRuntime) => {
   const folders = await runtime.configs.load();
   const visible: FolderRegistration[] = [];
   for (const folder of folders) {
-    if (runtime.visibleFolderIds.has(folder.id) || await folderHasLiveFiles(runtime, folder)) {
-      visible.push(folder);
+    if (runtime.visibleFolderIds.has(folder.id)) { visible.push(folder); continue; }
+    // A registered local copy must be inspected before deciding it is empty.
+    if (folder.downloads === true && !folder.browseOnly) {
+      await ensureFolderOpen(runtime, folder.id).catch(() => undefined);
     }
+    if (await folderHasLiveFiles(runtime, folder)) visible.push(folder);
   }
   return visible;
 };
@@ -1670,7 +1687,7 @@ const providerListAction = async (runtime: DocumentRuntime, id: string) => {
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   if (isProviderRoot(id)) {
     const folders = (await providerVisibleFolders(runtime)).map(folder => toEntry(folder, "", 0, true, 0,
-      folderHasLocalContent(runtime, folder)));
+      folderHasLocalContent(folder)));
     const scoped = folders.map(entry => ({ ...entry,
       id: scopedProviderId(entry.id, id === LOCAL_ROOT_DOCUMENT_ID ? "local" : "all") }));
     return id === LOCAL_ROOT_DOCUMENT_ID ? scoped.filter(entry => entry.available === true) : scoped;
@@ -1686,7 +1703,7 @@ const providerListAction = async (runtime: DocumentRuntime, id: string) => {
     : scoped;
   const { folderId } = decodeDocumentId(canonical);
   if (!runtime.registry!.getReplica(folderId)) return visible;
-  const { folder } = resolveDocument(runtime, canonical);
+  const { folder } = await resolveDocument(runtime, canonical);
   const stale = await readStaleForFolder(runtime, folder);
   return (await Promise.all(visible.map(async entry => {
     const path = decodeDocumentId(parseProviderId(entry.id).canonical).path;
@@ -1772,23 +1789,39 @@ const providerOpenAction = async (runtime: DocumentRuntime, id: string, mode: st
 };
 
 
+const listRemoteFolderRoot = async (
+  runtime: DocumentRuntime,
+  folder: FolderRegistration,
+  path: string,
+) => {
+  const remote = runtime.options.remoteDirectory;
+  if (!remote) return [];
+  const prefix = path ? `${path}/` : "";
+  return (await remote(folder.id, path)).map(entry => toEntry(folder, prefix + entry.name,
+    entry.size, entry.type === "directory", entry.modifiedMs, false));
+};
+
 const listEntriesAction = async (runtime: DocumentRuntime, id: string) => {
   if (id === ALL_ROOT_DOCUMENT_ID) {
     return (await runtime.configs.load()).map(folder => toEntry(folder, "", 0, true, 0,
-      folderHasLocalContent(runtime, folder)));
+      folderHasLocalContent(folder)));
   }
   if (runtime.vault.status().phase !== "unlocked") throw new Error("Document vault is locked.");
   const decoded = decodeDocumentId(id);
   const root = runtime.registry!.getState().find(folder => folder.id === decoded.folderId);
   if (root && !runtime.registry!.getReplica(root.id)) {
-    // Browse-only folder: metadata only. Listing must never download content.
-    const remote = runtime.options.remoteDirectory;
-    if (!remote) return [];
-    const prefix = decoded.path ? `${decoded.path}/` : "";
-    return (await remote(root.id, decoded.path)).map(entry => toEntry(root, prefix + entry.name,
-      entry.size, entry.type === "directory", entry.modifiedMs, false));
+    // Browse-only or credential-less folders stay metadata-only; opening local bytes
+    // is only safe when the device owns a folder credential.
+    if (root.browseOnly || !await runtime.vault.folderPassword(root.id)) {
+      return listRemoteFolderRoot(runtime, root, decoded.path);
+    }
+    await ensureFolderOpen(runtime, root.id);
+    const current = runtime.registry!.getState().find(value => value.id === root.id);
+    if (!runtime.registry!.getReplica(root.id) && (current?.error || current?.caseCollision?.length)) {
+      return listRemoteFolderRoot(runtime, root, decoded.path);
+    }
   }
-  const { folder, path, replica } = resolveDocument(runtime, id);
+  const { folder, path, replica } = await resolveDocument(runtime, id);
   if (!(await documentStat(runtime, id)).directory) throw new Error("Document is not a directory.");
   const prefix = path ? path + "/" : "";
   return (await (replica.publishedFiles?.() ?? replica.scan())).filter(file => !file.deleted && !file.invalid && [0, 1].includes(Number(file.type ?? 0)) &&
@@ -1806,7 +1839,7 @@ const createEntryAction = async (
   directory: boolean,
 ) => {
   assertReplicaPath(name); if (name.includes("/")) throw new Error("Expected one document name.");
-  const parent = resolveDocument(runtime, parentId), path = parent.path ? parent.path + "/" + name : name;
+  const parent = await resolveDocument(runtime, parentId), path = parent.path ? parent.path + "/" + name : name;
   if (!(await documentStat(runtime, parentId)).directory) throw new Error("Parent is not a directory.");
   const previous = (await parent.replica.scan()).find(info => info.name === path);
   if (previous && !previous.deleted) throw new Error("A document with that name already exists.");
@@ -1890,7 +1923,7 @@ const beginDownloadAction = async (
   const folder = runtime.registry?.getState().find(folder => folder.id === folderId);
   if (!folder) throw new Error("Document folder is unavailable.");
   const documentId = encodeDocumentId(folder.id, path);
-  const file = resolveDocument(runtime, documentId);
+  const file = await resolveDocument(runtime, documentId);
   const existing = (await file.replica.scan()).find(info => info.name === path && !info.deleted);
   if (existing && [...runtime.handles.values()].some(handle =>
     handle.documentId === documentId && handle.writer)) {
@@ -1939,7 +1972,7 @@ const finishDownloadAction = async (runtime: DocumentRuntime, id: number): Promi
     (download.ranges.length !== 1 || download.ranges[0].offset !== 0 || download.ranges[0].end !== download.size))) {
     throw new Error("Download is incomplete.");
   }
-  const file = resolveDocument(runtime, value.documentId);
+  const file = await resolveDocument(runtime, value.documentId);
   const digest = await value.writer.flush(false, download.modifiedMs);
   if (!(digest instanceof Uint8Array) || digest.length !== 32) throw new Error("Download digest is unavailable.");
   const hash = [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -1963,13 +1996,13 @@ const setSyncBaselineAction = async (
   id: string,
   baseline: NonNullable<CachedFileRecord["syncBaseline"]>,
 ): Promise<void> => {
-  const file = resolveDocument(runtime, id);
+  const file = await resolveDocument(runtime, id);
   await saveDocumentBaseline(file.bytes, { path: file.path, folderKey: runtime.folderKeys.get(file.folder.storageId)!,
     randomBytes: runtime.options.randomBytes, baseline });
 };
 
 const clearSyncBaselineAction = async (runtime: DocumentRuntime, id: string): Promise<void> => {
-  const file = resolveDocument(runtime, id);
+  const file = await resolveDocument(runtime, id);
   await deleteDocumentBaseline(file.bytes, file.path, runtime.folderKeys.get(file.folder.storageId)!);
 };
 
@@ -1977,7 +2010,7 @@ const loadSyncBaselineAction = async (
   runtime: DocumentRuntime,
   id: string,
 ): Promise<NonNullable<CachedFileRecord["syncBaseline"]> | undefined> => {
-  const file = resolveDocument(runtime, id);
+  const file = await resolveDocument(runtime, id);
   return loadDocumentBaseline(file.bytes, runtime.folderKeys.get(file.folder.storageId)!, file.path);
 };
 
@@ -2030,7 +2063,7 @@ const copyRangesAction = async (
 const openHandleAction = async (runtime: DocumentRuntime, id: string, mode: string): Promise<number> => {
   if (runtime.handles.size >= 64) throw new Error("Too many open documents.");
   if (!["r", "w", "wt", "wa", "rw", "rwt"].includes(mode)) throw new Error("Unsupported document mode.");
-  const file = resolveDocument(runtime, id);
+  const file = await resolveDocument(runtime, id);
   if ((await documentStat(runtime, id)).directory) throw new Error("Cannot open a directory.");
   const value: DocumentHandle = { documentId: id, dirty: false, append: mode === "wa" };
   if (mode === "r") value.reader = await createReplicaFileSource(file.replica, file.path, true);
@@ -2061,7 +2094,7 @@ const flushHandleAction = async (runtime: DocumentRuntime, id: number): Promise<
   } catch (error) {
     runtime.handles.delete(id);
     await value.writer.close();
-    runtime.recoveryIssues.set(resolveDocument(runtime, value.documentId).folder.storageId,
+    runtime.recoveryIssues.set((await resolveDocument(runtime, value.documentId)).folder.storageId,
       ["An encrypted edit needs recovery. Lock and unlock the vault to recover it; its data has been retained."]);
     throw error;
   }
@@ -2072,7 +2105,7 @@ const releaseHandleAction = async (runtime: DocumentRuntime, id: number, abort =
   if (abort || value.download) { await value.writer?.discard(); return; }
   try { if (value.dirty) await value.writer!.flush(); }
   catch (error) {
-    runtime.recoveryIssues.set(resolveDocument(runtime, value.documentId).folder.storageId,
+    runtime.recoveryIssues.set((await resolveDocument(runtime, value.documentId)).folder.storageId,
       ["An encrypted edit needs recovery. Lock and unlock the vault to recover it; its data has been retained."]);
     throw error;
   }
@@ -2100,7 +2133,7 @@ const collectVersion = async (
 };
 
 const listVersionsAction = async (runtime: DocumentRuntime, id: string) => {
-  const { folder, path } = resolveDocument(runtime, id);
+  const { folder, path } = await resolveDocument(runtime, id);
   if (!path) throw new Error("Choose a file to view its versions.");
   // Native folders archive plaintext versions in their own content root.
   const archive = folder.storageBackend === "native"
@@ -2130,7 +2163,7 @@ const versionResultOf = (info: { modified_s?: number; modified_ns?: number; size
 });
 
 const restoreVersionAction = async (runtime: DocumentRuntime, id: string, versionId: string) => {
-  const { folder, replica, path } = resolveDocument(runtime, id);
+  const { folder, replica, path } = await resolveDocument(runtime, id);
   if (!path) throw new Error("Choose a file to restore.");
   if (!/^(?:\d{13}-)?[a-f0-9]{32}$/.test(versionId)) throw new Error("Invalid document version.");
   const current = (await replica.scan()).find(file => file.name === path);
@@ -2158,6 +2191,7 @@ const collectCacheCandidates = async (
   folder: FolderRegistration,
   candidates: CacheCandidate[],
 ): Promise<void> => {
+  await ensureFolderOpen(runtime, folder.id);
   const replica = runtime.registry!.getReplica(folder.id)!;
   const bytes = runtime.storage.get(folder.storageId)!, key = runtime.folderKeys.get(folder.storageId)!;
   const access = await loadCacheAccess(bytes, key);
@@ -2248,7 +2282,7 @@ const clearDisposableDownloadsAction = async (runtime: DocumentRuntime) => {
 
 /** User-requested cache removal is not a synced file deletion. */
 const discardCachedFileAction = async (runtime: DocumentRuntime, id: string) => {
-  const { folder, path } = resolveDocument(runtime, id);
+  const { folder, path } = await resolveDocument(runtime, id);
   if (!path || !folder.downloads) throw new Error("Choose an attached download.");
   const candidates: CacheCandidate[] = [];
   await collectCacheCandidates(runtime, await effectiveProfileSettings(runtime), folder, candidates);
@@ -2490,6 +2524,7 @@ const releaseLocalCopyAction = async (runtime: DocumentRuntime, folderId: string
   if ([...runtime.handles.values()].some(handle => decodeDocumentId(handle.documentId).folderId === folder.id)) {
     throw new Error("Close this folder's open documents before releasing its local copy.");
   }
+  await ensureFolderOpen(runtime, folderId);
   const context = await sharedSettingsContext(runtime, true);
   const policy = context.result.settings
     ? folderRetentionPolicyFromSettings(context.result.settings, folderId)
@@ -2728,17 +2763,18 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
           shared.folders[folderId]?.shareTargets ?? [{ kind: "personal-space" }],
           context.membership.devices).some(id => sameDeviceId(id, remoteDeviceId)))
         .map(([folderId]) => folderId));
-      const documents = await Promise.all(registry.getState().filter(folder => folder.downloads && selected.has(folder.id))
-        .map(async folder => {
-          const replica = registry.getReplica(folder.id);
-          if (!replica) throw new Error("Document folder is not open.");
-          const password = await runtime.vault.folderPassword(folder.id);
-          if (!password) throw new Error("Registered folder credentials are unavailable.");
-          return {
-            id: folder.id, label: folder.label, replica,
-            encryption: { mode: "encrypted" as const, password },
-          };
-        }));
+      const sharedDocuments = registry.getState().filter(folder => folder.downloads && selected.has(folder.id));
+      for (const folder of sharedDocuments) await ensureFolderOpen(runtime, folder.id);
+      const documents = await Promise.all(sharedDocuments.map(async folder => {
+        const replica = registry.getReplica(folder.id);
+        if (!replica) throw new Error("Document folder is not open.");
+        const password = await runtime.vault.folderPassword(folder.id);
+        if (!password) throw new Error("Registered folder credentials are unavailable.");
+        return {
+          id: folder.id, label: folder.label, replica,
+          encryption: { mode: "encrypted" as const, password },
+        };
+      }));
       const result = [...(personalSpaceFolder && owned ? [{ id: personalSpaceFolder.id,
         label: "Syncpeer personal-space settings", replica: runtime.settingsFolder!.replica,
         internal: true, encryption: { mode: "encrypted" as const,
@@ -2748,30 +2784,30 @@ const createFolderActions = (runtime: DocumentRuntime) => ({
     }, "sessionSharedFolders");
   },
   favoriteSyncState: (folderId: string) => runQueued(runtime, async () => {
-    const { bytes, key } = favoriteStateTarget(runtime, folderId);
+    const { bytes, key } = await favoriteStateTarget(runtime, folderId);
     return loadFavoriteSyncState(bytes, key);
   }, "favoriteSyncState"),
   saveFavoriteSyncEntries: (folderId: string, entries: Record<string, FavoriteSyncEntry>) =>
     runQueued(runtime, async () => {
-      const { bytes, key } = favoriteStateTarget(runtime, folderId);
+      const { bytes, key } = await favoriteStateTarget(runtime, folderId);
       await saveFavoriteSyncEntries(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, entries);
     }),
   saveFavoriteSyncSummary: (folderId: string, summary: FavoriteSyncSummary) =>
     runQueued(runtime, async () => {
-      const { bytes, key } = favoriteStateTarget(runtime, folderId);
+      const { bytes, key } = await favoriteStateTarget(runtime, folderId);
       await saveFavoriteSyncSummary(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, summary);
     }, "saveFavoriteSyncSummary"),
   clearFavoriteRenames: (folderId: string, paths: string[]) => runQueued(runtime, async () => {
-    const { bytes, key } = favoriteStateTarget(runtime, folderId);
+    const { bytes, key } = await favoriteStateTarget(runtime, folderId);
     await clearFavoriteRenames(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, paths);
   }),
   clearFavoriteSyncEntry: (folderId: string, path: string) => runQueued(runtime, async () => {
-    const { bytes, key } = favoriteStateTarget(runtime, folderId);
+    const { bytes, key } = await favoriteStateTarget(runtime, folderId);
     await removeFavoriteSyncEntry(bytes, { folderKey: key, randomBytes: runtime.options.randomBytes }, path);
   }),
   recordFavoriteResolution: (folderId: string, path: string, resolution: "keep-local" | "keep-remote") =>
     runQueued(runtime, async () => {
-      const { bytes, key } = favoriteStateTarget(runtime, folderId);
+      const { bytes, key } = await favoriteStateTarget(runtime, folderId);
       const state = await loadFavoriteSyncState(bytes, key);
       const entries = { ...state.entries, [path]: { phase: "conflict" as const, attempts: 0,
         updatedAtMs: Date.now(), nextAttemptMs: 0, resolution } };
@@ -2796,7 +2832,7 @@ const createDirectoryActions = (runtime: DocumentRuntime) => ({
   remove: (id: string) => runQueued(runtime, () => removeDocumentAction(runtime, id)),
   removeSyncedFile: (id: string, version: string) => runQueued(runtime, async () => {
     if ([...runtime.handles.values()].some(handle => handle.documentId === id)) return false;
-    const file = resolveDocument(runtime, id);
+    const file = await resolveDocument(runtime, id);
     const current = (await file.replica.scan()).find(info => info.name === file.path && !info.deleted && !info.invalid);
     if (!current || Number(current.type ?? 0) !== 0 || versionVectorKey(current.version ?? {}) !== version) return false;
     await file.replica.edit!({ method: "delete", folderId: file.folder.id, path: file.path,

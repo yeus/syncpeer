@@ -134,6 +134,42 @@ test("document status reads the encrypted vault once without caching plaintext s
   } finally { await documents.close(); }
 });
 
+test("initializing an unlocked profile defers registered folder storage until first use", async () => {
+  const { openStorage } = memoryDocumentStorage();
+  const opened: string[] = [];
+  const trackingOpenStorage = async (id: string) => {
+    if (id !== "profile") opened.push(id);
+    return openStorage(id);
+  };
+  let remembered: string | null = null;
+  const options = { profileId: "lazy-folder-open-fixture", deviceCounterId: "60",
+    openStorage: trackingOpenStorage, profile: await openStorage("profile"), randomBytes,
+    availableBytes: async () => 1024 * 1024 * 1024, rememberedSecret: {
+      isDeviceUnlocked: async () => true, load: async () => remembered,
+      save: async value => { remembered = value; }, remove: async () => { remembered = null; },
+    } };
+  let documents = createDocumentFilesystem(options);
+  await documents.initialize();
+  await documents.createLocalVault();
+  await documents.register({ id: "photos", label: "Photos", password: "synthetic-photos-password" });
+  await documents.register({ id: "music", label: "Music", password: "synthetic-music-password" });
+  const before = await documents.status();
+  const photos = before.folders.find(folder => folder.id === "photos")!;
+  const music = before.folders.find(folder => folder.id === "music")!;
+  await documents.close();
+  opened.length = 0;
+  documents = createDocumentFilesystem(options);
+  const initialized = await documents.initialize();
+  assert.equal(initialized.vault.phase, "unlocked");
+  assert.deepEqual(opened, [], "Initialization must not open every registered folder store");
+  assert.deepEqual(initialized.folders.map(folder => folder.id).sort(), ["music", "photos"]);
+  assert.deepEqual((await documents.list(encodeDocumentId("photos", ""))).map(entry => entry.name), []);
+  assert.deepEqual(opened, [photos.storageId], "Browsing one folder opens only that folder");
+  assert.deepEqual((await documents.list(encodeDocumentId("music", ""))).map(entry => entry.name), []);
+  assert.deepEqual([...opened].sort(), [music.storageId, photos.storageId].sort());
+  await documents.close();
+});
+
 test("merging existing peer passwords skips redundant encrypted vault rewrites", async () => {
   const { openStorage } = memoryDocumentStorage();
   const bytes = await openStorage("profile");
@@ -1852,7 +1888,7 @@ test("Local-scoped stat and open work for files that are available locally", asy
   } finally { await documents.close(); }
 });
 
-test("a case collision during folder opening is retained in status without aborting initialization", async () => {
+test("a case collision found on first folder use is retained in status without aborting later use", async () => {
   const { openStorage } = memoryDocumentStorage();
   let remembered: string | null = null;
   const options = async () => ({
@@ -1877,6 +1913,8 @@ test("a case collision during folder opening is retained in status without abort
     }
     documents = createDocumentFilesystem(await options());
     await documents.initialize();
+    assert.deepEqual(await documents.list(encodeDocumentId("case", "")), [],
+      "The collision is discovered lazily and does not abort the folder listing");
     const folder = (await documents.status()).folders.find(value => value.id === "case")!;
     assert.ok(folder.caseCollision?.length, "the open-time collision is retained in folder status");
     assert.match(folder.error ?? "", /case-insensitive/i);

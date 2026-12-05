@@ -393,7 +393,9 @@ const hydrate = async (args: ConnectionActionArgs) => {
     const settings = await client.loadProfileSettings();
     applyFolderSelectionSettings(state, settings);
     state.favorites.items = await client.listFavorites();
-    await loadFavoriteSyncStates();
+    // Folder sync state and summaries are non-essential for first paint. Their
+    // reads may open each selected folder store, so keep them off the startup path.
+    void loadFavoriteSyncStates();
     const fileFavorites = new Map<string, string[]>();
     for (const favorite of state.favorites.items) {
       if (favorite.kind !== "file") continue;

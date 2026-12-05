@@ -48,6 +48,7 @@
   } = $props();
   let status = $state<Awaited<ReturnType<ReturnType<typeof createDocumentFilesystem>["status"]>> | null>(null);
   let error = $state(""), busy = $state(false), migrating = $state("");
+  let refreshing = $state(0);
   let settings = $state<SyncpeerProfileSettings | null>(null);
   let sharedSettings = $state<PersonalSpaceSettings | null>(null);
   let sharedConflicts = $state<Array<{ path: string[]; heads: string[];
@@ -92,22 +93,29 @@
   }
 
   async function refresh() {
-    status = await command<NonNullable<typeof status>>({ operation: "status" });
-    if (status.vault.phase !== "unlocked") { settings = null; sharedSettings = null; sharedConflicts = []; return; }
-    releaseHistory = await command<typeof releaseHistory>({ operation: "localReleaseHistory" });
-    settings = await command<SyncpeerProfileSettings>({ operation: "profileSettings" });
-    patternDraft = settings.folders[folderId]?.ignorePatterns.join("\n") ?? "";
-    const membership = await command<{ localDeviceId: string | null; devices: typeof trustedDevices }>
-      ({ operation: "ownedDevices" });
-    trustedDevices = membership.devices;
-    localTrustedDeviceId = membership.localDeviceId;
-    if (membership.devices.length) {
-      const shared = await command<{ settings: PersonalSpaceSettings | null; conflicts: typeof sharedConflicts }>
-        ({ operation: "sharedPersonalSpaceSettings" });
-      sharedSettings = shared.settings;
-      sharedConflicts = shared.conflicts.filter(conflict =>
-        conflict.path[0] === "folders" && conflict.path[1] === folderId);
-    } else { sharedSettings = null; sharedConflicts = []; }
+    refreshing += 1;
+    try {
+      status = await command<NonNullable<typeof status>>({ operation: "status" });
+      if (status.vault.phase !== "unlocked") { settings = null; sharedSettings = null; sharedConflicts = []; return; }
+      // Load the local selection first; release history and trust data are
+      // independent extras and must not keep the sync controls hidden.
+      settings = await command<SyncpeerProfileSettings>({ operation: "profileSettings" });
+      patternDraft = settings.folders[folderId]?.ignorePatterns.join("\n") ?? "";
+      releaseHistory = await command<typeof releaseHistory>({ operation: "localReleaseHistory" });
+      const membership = await command<{ localDeviceId: string | null; devices: typeof trustedDevices }>
+        ({ operation: "ownedDevices" });
+      trustedDevices = membership.devices;
+      localTrustedDeviceId = membership.localDeviceId;
+      if (membership.devices.length) {
+        const shared = await command<{ settings: PersonalSpaceSettings | null; conflicts: typeof sharedConflicts }>
+          ({ operation: "sharedPersonalSpaceSettings" });
+        sharedSettings = shared.settings;
+        sharedConflicts = shared.conflicts.filter(conflict =>
+          conflict.path[0] === "folders" && conflict.path[1] === folderId);
+      } else { sharedSettings = null; sharedConflicts = []; }
+    } finally {
+      refreshing -= 1;
+    }
   }
 
   async function importFolder() {
@@ -371,6 +379,9 @@
   <h1>Folder settings: {folderLabel || folderId}</h1>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if actionError}<p role="alert">{actionError}</p>{/if}
+  {#if managedStorage && refreshing > 0 && !settings}
+    <p role="status" data-testid="folder-settings-loading">Loading folder settings…</p>
+  {/if}
   {#if folder?.caseCollision?.length}
     <p role="alert">Case-insensitive path collision: {folder.caseCollision.slice(0, 3)
       .map((collision: { left: string; right: string }) => `${collision.left} / ${collision.right}`).join("; ")}.
@@ -530,6 +541,7 @@
         <button disabled={busy} onclick={() => savePatterns(folderId)}>Save ignore patterns</button>
         <fieldset>
           <legend>File storage</legend>
+          {#if folder}
           <p>Current: {folder.storageBackend === "native" ? "a local directory" : "encrypted Syncpeer storage"}.</p>
           {#if folder.storageBackend === "native"}
             <button disabled={busy} onclick={() => void moveStorage(folder.id, "virtual")}>Move to encrypted storage</button>
@@ -643,6 +655,9 @@
                 <button disabled={busy} onclick={() => void confirmMissingFiles(folder.id)}>Confirm the deletion</button>
               {/if}
             {/if}
+          {/if}
+          {:else}
+            <p>This folder is not registered in the device's document store, so local storage settings are unavailable. Register or recover the folder first.</p>
           {/if}
         </fieldset>
         <fieldset>

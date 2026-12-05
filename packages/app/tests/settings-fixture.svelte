@@ -37,6 +37,7 @@
   function settingsBack() { if (section !== "overview" && fromOverview) section = "overview"; else page = "main"; }
   let personalSpaceEnabled = $state(false);
   let managedStorage = $state(true), selectedFolderId = $state("photos");
+  let folderRegistered = $state(true);
   let password = $state("synthetic-folder-password");
   let folderLocked = $state(true);
   let folderLocalDirectory = $state(false);
@@ -78,13 +79,13 @@
   async function command<T>(request: Record<string, unknown>): Promise<T> {
     record(request);
     switch (request.operation) {
-      case "status": return { vault: { phase, personalSpaceEnabled }, folders: [
+      case "status": return { vault: { phase, personalSpaceEnabled }, folders: folderRegistered ? [
         { id: "photos", label: "Photos", downloads: true,
           ...(caseWarning ? { caseSensitivity: "insensitive", caseSensitivityAssumed: true, phase: "error",
             caseCollision: [{ left: "Photos/a.txt", right: "photos/a.txt" }],
             error: "Incoming update contains case-insensitive paths: Photos/a.txt / photos/a.txt." } : {}) },
         { id: "documents", label: "Documents", downloads: true },
-      ], pendingLocalReleases: [] } as T;
+      ] : [], pendingLocalReleases: [] } as T;
       case "profileSettings": return profile as T;
       case "ownedDevices": return { localDeviceId: "synthetic-device", devices } as T;
       case "sharedPersonalSpaceSettings": return { settings: { folders: {
@@ -123,6 +124,13 @@
 <button data-testid="uninitialized-fixture" onclick={() => { phase = "uninitialized"; personalSpaceEnabled = false; }}>Reset fixture</button>
 <button data-testid="personal-space-enabled-fixture" onclick={() => { personalSpaceEnabled = true; }}>Enable Personal Space fixture</button>
 <button data-testid="browser-fixture" onclick={() => { managedStorage = false; }}>Browser fixture</button>
+<button data-testid="unregistered-folder-fixture" onclick={() => {
+  phase = "unlocked"; managedStorage = true; folderRegistered = false;
+  selectedFolderId = "photos"; folderLocked = true; page = "folder";
+}}>Unregistered folder fixture</button>
+<button data-testid="registered-folder-fixture" onclick={() => {
+  folderRegistered = true; page = "main";
+}}>Registered folder fixture</button>
 <button data-testid="folder-list-fixture" onclick={() => {
   app.session.isConnected = true; app.session.currentFolderId = ""; page = "folders";
   app.sync.folderSummaries = { photos: { phase: "checking", pending: 3, problems: 0, checkedAtMs: 1 } };

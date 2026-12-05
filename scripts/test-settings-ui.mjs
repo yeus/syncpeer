@@ -555,6 +555,16 @@ async function runSettingsUiTest(browser) {
   await click("[data-testid='onboarding-skip']");
   await browser.$("[data-testid='personal-space-onboarding']").waitForExist({ reverse: true });
   console.log("Passed: failed diagnostic logging cannot block password generation or skip.");
+  await click("[data-testid='unregistered-folder-fixture']");
+  await waitFor("[data-testid='folder-settings-page']");
+  await waitFor("textarea");
+  const unregisteredSettings = await text();
+  assert.match(unregisteredSettings, /Sync on this device/);
+  assert.match(unregisteredSettings, /Ignored patterns/);
+  assert.match(unregisteredSettings, /not registered in the device's document store/);
+  assert.equal(await browser.$("[data-testid='folder-settings-loading']").isExisting(), false);
+  console.log("Passed: folder settings render their sync controls when document status lacks the folder registration.");
+  await click("[data-testid='registered-folder-fixture']");
 }
 
 async function main() {

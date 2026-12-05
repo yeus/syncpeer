@@ -222,5 +222,17 @@ export async function scanReplicaIndex(
     const current = after.get(name);
     return !current || current.revision !== entry.revision || current.size !== entry.size || current.type !== entry.type;
   })) throw new Error("Local replica changed during hashing.");
+  // Syncthing treats an omitted permissions field as mode 0. Native/Android
+  // storage cannot report Unix modes, so advertise "use the receiver default"
+  // and a readable fallback instead of letting peers create inaccessible files.
+  for (const [name, entry] of Object.entries(files)) {
+    if (entry.info.deleted) continue;
+    const hadPermissions = typeof entry.info.permissions === "number" && entry.info.permissions !== 0;
+    const permissions = hadPermissions ? entry.info.permissions! : entry.info.type === 1 ? 0o755 : 0o644;
+    const no_permissions = entry.info.no_permissions ?? !hadPermissions;
+    if (permissions !== entry.info.permissions || no_permissions !== entry.info.no_permissions) {
+      files[name] = { ...entry, info: { ...entry.info, permissions, no_permissions } };
+    }
+  }
   return { format: 1, sequence, files };
 }

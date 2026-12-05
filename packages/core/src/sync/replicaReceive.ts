@@ -24,8 +24,13 @@ const normalizeInfo = (file: BepFileInfo): BepFileInfo => {
   const type = Number(file.type ?? 0);
   const size = Number(file.size ?? 0);
   if ((type !== 0 && type !== 1) || !Number.isSafeInteger(size) || size < 0) throw new Error("Unsupported replica entry.");
+  // A missing permissions field means mode 0 on the wire. Do not store or
+  // re-advertise that; use the receiver's default instead.
+  const hadPermissions = typeof file.permissions === "number" && file.permissions !== 0;
+  const permissions = hadPermissions ? file.permissions! : type === 1 ? 0o755 : 0o644;
+  const noPermissions = file.no_permissions ?? !hadPermissions;
   return { name: file.name, type, size, deleted: !!file.deleted, invalid: !!file.invalid,
-    permissions: file.permissions, no_permissions: file.no_permissions,
+    permissions, no_permissions: noPermissions,
     modified_by: file.modified_by, block_size: Number(file.block_size ?? 0),
     modified_s: Number(file.modified_s ?? 0), modified_ns: Number(file.modified_ns ?? 0),
     version: { counters: file.version?.counters?.map(counter => ({ id: String(counter.id), value: String(counter.value) })) ?? [] },

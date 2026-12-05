@@ -47,6 +47,42 @@ test("replica receive passes full metadata to the shared streaming encrypted sin
   } finally { metadata.fileKey.fill(0); folder.folderKey.fill(0); }
 });
 
+test("a local replica scan advertises explicit permissions, never mode zero", async () => {
+  const bytes = Uint8Array.of(1, 2, 3);
+  let index: ReplicaIndex | null = null;
+  const replica = createFolderReplica({
+    withLock: async operation => operation(),
+    listEntries: async () => [
+      { path: "file.txt", type: "file", size: bytes.length, modifiedMs: 1000, revision: "file-1" },
+      { path: "directory", type: "directory", size: 0, modifiedMs: 1000, revision: "dir-1" },
+    ],
+    readRange: async () => bytes,
+    loadIndex: async () => index,
+    saveIndex: async value => { index = structuredClone(value); },
+    flushChanges: async () => {},
+    archive: async () => assert.fail("No archive"),
+    makeDirectory: async () => assert.fail("No directory"),
+    remove: async () => assert.fail("No removal"),
+    createSink: async () => assert.fail("No sink"),
+  }, "42", sha256);
+  await replica.scan();
+  assert.equal(index!.files["file.txt"].info.permissions, 0o644);
+  assert.equal(index!.files["file.txt"].info.no_permissions, true);
+  assert.equal(index!.files.directory.info.permissions, 0o755);
+  assert.equal(index!.files.directory.info.no_permissions, true);
+
+  // Existing indexes may already contain entries without permission fields;
+  // the next scan must upgrade them instead of continuing to advertise mode 0.
+  index = { format: 1, sequence: 1, files: {
+    "file.txt": { revision: "file-1", info: { name: "file.txt", type: 0, size: bytes.length,
+      modified_s: 1, modified_ns: 0, deleted: false, blocks: [], sequence: 1,
+      version: { counters: [] } } },
+  } };
+  await replica.scan();
+  assert.equal(index!.files["file.txt"].info.permissions, 0o644);
+  assert.equal(index!.files["file.txt"].info.no_permissions, true);
+});
+
 test("preverified local block plans avoid the extra source hashing pass", async () => {
   const source = Uint8Array.from({ length: 131075 }, (_, index) => index % 251);
   const blocks = [0, 131072].map(offset => ({
